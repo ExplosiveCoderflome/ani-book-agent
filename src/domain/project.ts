@@ -117,7 +117,7 @@ export const operationAvailabilitySchema = z.object({
   activeJob: productionJobSchema.optional(),
 });
 export type OperationAvailability = z.infer<typeof operationAvailabilitySchema>;
-export interface ProjectSnapshot { novel: NovelState; availability: OperationAvailability; files: NovelFileView[]; characterStates: NovelLedger["characters"]; activeJob?: ProductionJob }
+export interface ProjectSnapshot { novel: NovelState; availability: OperationAvailability; files: NovelFileView[]; characterStates: NovelLedger["characters"]; pendingProposalIds: string[]; activeJob?: ProductionJob }
 
 export const continuityDeltaSchema = z.object({
   characterUpdates: z.array(z.object({ id: z.string(), name: z.string().optional(), role: z.string().optional(), goal: z.string().optional(), state: z.string().optional(), knowledge: z.array(z.string()).default([]), relationships: z.array(z.string()).default([]) })).default([]),

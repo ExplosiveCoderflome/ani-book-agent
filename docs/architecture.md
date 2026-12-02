@@ -35,7 +35,9 @@ React 作者工作区 / Mastra Studio
 
 主 Agent 的确定性工具包括 `read_project`、`search_project`、`read_skill`、`read_reference`、`propose_patch`、`start_job`。`read_reference` 只能读取已完成报告、阶段、章节分析和短证据，不能修改参考书或把参考书事实写入连续性账本。工具只读取、校验或发起运行，不调用模型，也不能绕过 Domain 写权威文件。
 
-官方创作方法为七个版本化 Skill：`discovery`、`blueprint`、`character-planning`、`volume-planning`、`chapter-writing`、`critique`、`project-review`。作品可以绑定已发布的方法版本；任务记录已解析的版本，但 Workspace 仍按当前绑定读取资源，不保证所有资源在运行中完全冻结。
+官方创作方法为七个版本化 Skill：`discovery`、`blueprint`、`character-planning`、`volume-planning`、`chapter-writing`、`critique`、`project-review`。写作和项目审查任务只在启动时读取一次作品绑定，将已启用项解析为具体发布版本，保留 Agent 与任务范围并写入执行信封。`skillVersions` 是冻结绑定的派生索引，两者必须一致；同一 Skill 的冲突版本不能进入任务。
+
+Workflow 提示词、Critic 指令、Workspace 和兼容 `read_skill` 入口统一使用信封中的固定版本。Mastra 的版本化资源树与内容哈希提供 `SKILL.md`、references、scripts、assets 的读取，不复制资源或引入独立存储。发布、回滚、绑定变化和归档只影响新任务；恢复执行不重新解析当前绑定。缺失快照、版本、资源树或资源时停止，不静默回退或忽略；普通交互聊天继续使用当前绑定，TXT 导出不依赖创作方法。
 
 ## 数据与权限
 
@@ -62,11 +64,13 @@ Skill 绑定的首次初始化使用固定的系统入口，幂等创建受保�
 
 补丁原文及决策保存在版本化的 `workspace/proposals/` 文件中。批准和拒绝必须匹配登记的原提案；不能替换内容后沿用同一 ID，也不能重新应用已拒绝的提案。重复提交同一已应用提案保持幂等。
 
+网页审批调用作者批准/拒绝入口，等待保存期间禁用双方按钮，失败保留原提案。项目快照从已登记的提案文件投影 `pendingProposalIds`；聊天记录中的历史工具结果仅在该白名单内才能恢复审批面板，缺少白名单时不恢复。聊天成功或失败后均刷新权威状态。
+
 `novel-state.yaml` 的生产授权只记录任务身份、允许的目标/范围和已确认规划版本，不复制 Mastra 的执行游标、重试或暂停快照。卷规划生成只保存待确认资产；标准生产的作者继续动作确认当时的计划/曲线哈希，后续编辑使该许可失效。全自动开书的前三章由明确模式授权。章节提交还必须提供完整 Critic 验收结果与所用上下文版本，只有 `accepted` 且所有权、顺序、范围和版本仍有效时才能推进 `nextChapter`。
 
 失败任务保留占用供作者重试或放弃，同时撤销旧运行的提交权限；成功和取消按任务所有权释放占用。重试原子替换旧任务，旧任务的迟到收尾不能影响新任务。
 
-升级前缺少生产授权记录的活动任务需要取消后重新启动；未登记到 `workspace/proposals/` 的历史待审批提案需要重新生成。已有正文和作者文件不需要迁移。
+升级前缺少生产授权或 Skill 资源快照的旧写作/项目审查任务需要取消后重新启动；未登记到 `workspace/proposals/` 的历史待审批提案需要重新生成。已有正文和作者文件不需要迁移。
 
 ## Mastra Workflow
 

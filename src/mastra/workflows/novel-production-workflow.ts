@@ -5,7 +5,7 @@ import { parse, stringify } from "yaml";
 import { criticResultSchema, executionEnvelopeSchema, productionInteractionModeSchema, productionJobRequestSchema, volumeTensionCurveSchema, volumeTensionPath, volumeTensionPointSchema, type CriticResult, type ExecutionEnvelope, type ProductionJobRequest, type ReferenceAdaptation } from "../../domain";
 import type { CreativeAgentPort, ModelSettingsPort, NovelWorkflowStore } from "../../application/ports";
 import { generateWithGuard } from "../generation-guard";
-import { readSkill } from "../skill-loader";
+import { readPinnedSkill } from "../skill-loader";
 import { generateStructuredOutput, structuredOutputOptions } from "../structured-output";
 
 export const productionWorkflowInputSchema = productionJobRequestSchema.extend({
@@ -151,7 +151,7 @@ async function ensureVolumePlan(execution: ExecutionEnvelope, fromChapter: numbe
     repository.readProjectFile(novelId, "book/tension-curve.yaml", 0, 30_000),
     repository.readProjectFile(novelId, "book/ledger.yaml", 0, 50_000),
     readCharacterAssets(novelId, Object.keys(state.files)),
-    readSkill("volume-planning", skillVersions["volume-planning"]),
+    readPinnedSkill("volume-planning", skillVersions),
     adaptationsForRange(novelId, fromChapter, toChapter),
   ]);
   const adaptations = adaptationItems.map((item) => item.adaptation);
@@ -255,7 +255,7 @@ async function reviewProject(input: z.infer<typeof productionWorkflowInputSchema
   const authorityPaths = ["book/blueprint.md", "book/ledger.yaml", ...files.filter((file) => file.path.startsWith("volumes/")).map((file) => file.path)].filter((path) => existing.has(path));
   const [sourceFiles, skill] = await Promise.all([
     Promise.all([...new Set([...authorityPaths, ...paths])].map((path) => repository.readProjectFile(input.novelId, path, 0, 80_000))),
-    readSkill("project-review", input.skillVersions["project-review"]),
+    readPinnedSkill("project-review", execution.skillVersions),
   ]);
   const byPath = new Map(sourceFiles.map((file) => [file.path, file]));
   const authority = authorityPaths.map((path) => compactAuthority(byPath.get(path)!));
@@ -379,7 +379,7 @@ async function chapterContext(novelId: string, chapter: number, volumePath: stri
 
 async function writeChapter(execution: ExecutionEnvelope, chapter: number, source: string, feedback = "", parentAbortSignal?: AbortSignal) {
   const { skillVersions } = execution;
-  const skill = await readSkill("chapter-writing", skillVersions["chapter-writing"]);
+  const skill = await readPinnedSkill("chapter-writing", skillVersions);
   const context = requestContext(execution, "writer", "writing");
   const selected = await settings("writer", 6_000);
   const result = await generateWithGuard(`生成第 ${chapter} 章`, (abortSignal) => novelAgent.generate(`${skill}\n\n第 ${chapter} 章权威上下文：\n${source}${feedback ? `\n\n作者处理意见：${feedback}` : ""}\n\n直接从上一章结束后的新动作、新压力或新决定写起。不得复述上一章，不得把上一章正文包含在输出中。只输出第 ${chapter} 章正文。`, { requestContext: context, abortSignal, toolChoice: "none", providerOptions: productionProviderOptions, modelSettings: selected }), undefined, { abortSignal: parentAbortSignal, progressId: execution.runId });
@@ -390,7 +390,7 @@ async function writeChapter(execution: ExecutionEnvelope, chapter: number, sourc
 async function critiqueChapter(execution: ExecutionEnvelope, chapter: number, source: string, text: string, parentAbortSignal?: AbortSignal): Promise<CriticResult> {
   const { skillVersions } = execution;
   const context = requestContext(execution, "critic", "reviewing");
-  const [skill, characterSkill, selected] = await Promise.all([readSkill("critique", skillVersions.critique), readSkill("character-planning", skillVersions["character-planning"]), settings("critic", 2_500)]);
+  const [skill, characterSkill, selected] = await Promise.all([readPinnedSkill("critique", skillVersions), readPinnedSkill("character-planning", skillVersions), settings("critic", 2_500)]);
   const prompt = `${skill}\n\n需要创建新角色档案时遵循以下方法：\n${characterSkill}\n\n第 ${chapter} 章权威上下文：\n${source}\n\n待验收正文：\n${text}\n\n必须逐项比较“上一章稳定正文”和待验收正文。若待验收正文复制、近似改写或重新表演上一章的主要段落/事件，不得 accepted；可删除重复部分且剩余正文仍完整则 repair，否则 replan。`;
   return generateValidatedStructure({ schema: criticResultSchema, label: `第 ${chapter} 章验收`, prompt, agent: novelCritic, context, selected, parentAbortSignal });
 }
@@ -403,7 +403,7 @@ export function chapterQualityAction(verdict: CriticResult["verdict"], completed
 
 async function rewriteChapterForQuality(execution: ExecutionEnvelope, chapter: number, source: string, text: string, review: CriticResult, rewriteNumber: number, interactionMode: z.infer<typeof productionInteractionModeSchema>, parentAbortSignal?: AbortSignal) {
   const context = requestContext(execution, "writer", "writing");
-  const [skill, selected] = await Promise.all([readSkill("chapter-writing", execution.skillVersions["chapter-writing"]), settings("writer", 7_000)]);
+  const [skill, selected] = await Promise.all([readPinnedSkill("chapter-writing", execution.skillVersions), settings("writer", 7_000)]);
   const action = review.verdict === "replan"
     ? "先在内部重新规划本章的目标、阻力、转折、因果链与章末钩子，再据此彻底重写"
     : "保持已经成立的事件结果与连续性，只修复审查指出的问题并重写受影响段落";
@@ -434,6 +434,7 @@ const runStep = createStep({
     const state = await repository.get(inputData.novelId);
     const execution = inputData.execution;
     if (!execution || state.productionAuthorization?.jobId !== inputData.jobId) throw new Error("此任务缺少生产授权，请取消旧任务并重新启动");
+    if (inputData.goal !== "export" && !execution.skillBindings) throw new Error("此任务缺少创作方法快照，请取消旧任务并重新启动");
     await assertAdaptationVersions(execution);
     if (execution.runId !== inputData.jobId || execution.novelId !== inputData.novelId || execution.novelStateHash !== inputData.baseStateHash) throw new Error("执行信封与任务输入不一致");
     if (state.activeJobId !== inputData.jobId) throw new Error("活动任务标识已经变化");

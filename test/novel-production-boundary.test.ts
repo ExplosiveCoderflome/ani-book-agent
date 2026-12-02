@@ -17,7 +17,14 @@ test("the production step uses the commit boundary for planning consent, accepte
     await rm(root, { recursive: true, force: true });
   });
   const novels = new NovelRepository(root);
-  bindSkillCatalog({ version: async () => ({ files: [{ path: "SKILL.md", kind: "text", content: "遵守当前章节计划和验收要求。" }] }) } as any);
+  const skillVersions = Object.fromEntries(["volume-planning", "chapter-writing", "critique", "character-planning", "project-review"].map((id) => [id, id + "-v1"]));
+  const skillBindings = { version: 1 as const, skills: Object.entries(skillVersions).map(([skillId, version]) => ({ skillId, version, enabled: true, agents: [], tasks: [] })) };
+  const skillReads: string[] = [];
+  bindSkillCatalog({ version: async (id: string, version: string) => {
+    assert.equal(version, skillVersions[id]);
+    skillReads.push(id);
+    return { files: [{ path: "SKILL.md", kind: "text", content: "遵守当前章节计划和验收要求。" }] };
+  } } as any);
   let planningCalls = 0;
   let proseCalls = 0;
   let planningTo = 1;
@@ -36,7 +43,7 @@ test("the production step uses the commit boundary for planning consent, accepte
       await waitForWriter?.();
       return { text: "# 第一章\n\n主角发现证据，决定立即追上失踪的同伴。" };
     } },
-    novelCritic: { generate: async () => ({ object: acceptedReview({ verdict }) }) },
+    novelCritic: { generate: async (_prompt, options) => ({ object: options.requestContext.get("execution").taskType === "review_project" ? { summary: "当前文件的审查完成。", strengths: [], findings: [] } : acceptedReview({ verdict }) }) },
   });
   const step = workflow.steps["run-production"]!;
   async function start(jobId: string, autonomous = false) {
@@ -50,7 +57,7 @@ test("the production step uses the commit boundary for planning consent, accepte
     const scope = { fromChapter: 1, toChapter: autonomous ? 3 : 1 };
     const state = await novels.claimProductionJob(novel.novelId, jobId, { goal: "write_chapters", scope }, interactionMode);
     const baseStateHash = novels.stateHash(state);
-    const execution = executionEnvelopeSchema.parse({ schemaVersion: 1, runId: jobId, traceId: jobId, novelId: novel.novelId, taskType: "write_chapters", stage: "planning", novelStateHash: baseStateHash, preferenceVersion: 0, skillVersions: {}, allowedTools: [], requiresApproval: true, contextBudget: 32_000 });
+    const execution = executionEnvelopeSchema.parse({ schemaVersion: 1, runId: jobId, traceId: jobId, novelId: novel.novelId, taskType: "write_chapters", stage: "planning", novelStateHash: baseStateHash, preferenceVersion: 0, skillVersions, skillBindings, allowedTools: [], requiresApproval: true, contextBudget: 32_000 });
     return productionWorkflowInputSchema.parse({ novelId: novel.novelId, jobId, goal: "write_chapters", scope, interactionMode, baseStateHash, execution, tensionCurveRequired: true });
   }
   const execute = (inputData: ReturnType<typeof productionWorkflowInputSchema.parse>, resume = false, signal = new AbortController().signal) => step.execute({
@@ -70,7 +77,10 @@ test("the production step uses the commit boundary for planning consent, accepte
     curve.points[0].tension = 73;
     const authorCurve = await novels.saveAuthorFile(input.novelId, file.path, stringify(curve), file.sha256);
     await novels.confirmProductionPlan(input.novelId, input.jobId);
-    const completed = await execute(input, true) as any;
+    // A persisted/resumed run keeps its envelope even if a legacy top-level
+    // version map disagrees with it.
+    const restored = productionWorkflowInputSchema.parse(JSON.parse(JSON.stringify({ ...input, skillVersions: { "chapter-writing": "new-version" } })));
+    const completed = await execute(restored, true) as any;
     assert.equal(completed.status, "completed");
     const state = await novels.get(input.novelId);
     assert.equal(state.nextChapter, 2);
@@ -79,6 +89,30 @@ test("the production step uses the commit boundary for planning consent, accepte
     assert.equal((await novels.readLedger(input.novelId)).continuity[0]?.chapter, 1);
     assert.equal(planningCalls, 1);
     assert.equal(proseCalls, 1);
+    assert.ok(skillReads.includes("chapter-writing") && skillReads.includes("critique"));
+  });
+
+  await t.test("legacy runs without a Skill snapshot stop before planning or prose", async () => {
+    const input = await start("legacy-skill-job");
+    delete input.execution!.skillBindings;
+    const calls = planningCalls + proseCalls;
+    await assert.rejects(execute(input), /缺少创作方法快照/);
+    assert.equal(planningCalls + proseCalls, calls);
+    assert.equal((await novels.get(input.novelId)).nextChapter, 1);
+  });
+
+  await t.test("project review reads the envelope version instead of the legacy top-level map", async () => {
+    const novel = await novels.create("固定审查方法");
+    const jobId = "review-skill-job";
+    const request = { goal: "review_project" as const, scope: { paths: ["workspace/ideas.md"] } };
+    const state = await novels.claimProductionJob(novel.novelId, jobId, request, "standard");
+    const baseStateHash = novels.stateHash(state);
+    const execution = executionEnvelopeSchema.parse({ schemaVersion: 1, runId: jobId, traceId: jobId, novelId: novel.novelId, taskType: request.goal, stage: "reviewing", novelStateHash: baseStateHash, preferenceVersion: 0, skillVersions, skillBindings, allowedTools: [], requiresApproval: true, contextBudget: 32_000 });
+    const input = productionWorkflowInputSchema.parse({ ...request, novelId: novel.novelId, jobId, baseStateHash, execution, skillVersions: { "project-review": "wrong-version" } });
+    const result = await execute(input) as any;
+    assert.equal(result.status, "completed");
+    assert.ok(skillReads.includes("project-review"));
+    assert.ok((await novels.readProjectFile(novel.novelId, result.reportPath)).content.includes("当前文件的审查完成"));
   });
 
   await t.test("a draft that still fails review never becomes a stable chapter", async () => {

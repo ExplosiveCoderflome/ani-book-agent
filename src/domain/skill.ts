@@ -27,6 +27,16 @@ export const skillBindingSchema = z.object({
   tasks: z.array(z.string().min(1).max(120)).max(30).default([]),
 });
 export const skillBindingsSchema = z.object({ version: z.literal(1), skills: z.array(skillBindingSchema).max(200) });
+export const frozenSkillBindingsSchema = skillBindingsSchema.extend({
+  skills: z.array(skillBindingSchema.extend({ version: z.string().trim().min(1).max(120).refine((version) => version !== "latest", "运行中的 Skill 必须使用固定版本。") })).max(200),
+}).superRefine((bindings, ctx) => {
+  const versions = new Map<string, string>();
+  bindings.skills.forEach((binding, index) => {
+    const previous = versions.get(binding.skillId);
+    if (previous && previous !== binding.version) ctx.addIssue({ code: "custom", message: "同一 Skill 不能冻结为多个不同版本。", path: ["skills", index, "version"] });
+    versions.set(binding.skillId, binding.version);
+  });
+});
 export type SkillBinding = z.infer<typeof skillBindingSchema>;
 export type SkillBindings = z.infer<typeof skillBindingsSchema>;
 

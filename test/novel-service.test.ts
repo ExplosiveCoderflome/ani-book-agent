@@ -2,7 +2,41 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { classifyProductionError, createNovelService, workflowTimestamp } from "../src/application/novel-service";
-import { newNovelState } from "../src/domain";
+import { newNovelState, type SkillBindings } from "../src/domain";
+
+const skillVersions = Object.fromEntries(["volume-planning", "chapter-writing", "critique", "character-planning"].map((id) => [id, id + "-v1"]));
+const frozenBindings = (): SkillBindings => ({ version: 1, skills: Object.entries(skillVersions).map(([skillId, version]) => ({ skillId, version, enabled: true, agents: [], tasks: [] })) });
+
+test("job creation captures Skill bindings once and persists an isolated version snapshot", async () => {
+  const state = newNovelState("冻结方法", randomUUID(), new Date().toISOString());
+  state.phase = "writing";
+  for (const filePath of ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml"]) state.files[filePath] = { sha256: "a".repeat(64), version: 1, source: "agent", protected: false, updatedAt: state.updatedAt };
+  const bindings = frozenBindings();
+  bindings.skills[0]!.agents = ["novel-agent"];
+  const expectedBindings = structuredClone(bindings);
+  let freezes = 0; let runs = 0; let started: any;
+  const deps: any = {
+    novels: { get: async () => state, stateHash: () => "b".repeat(64), claimProductionJob: async () => state },
+    skills: { freezeBindings: async () => { freezes += 1; return bindings; }, resolveForAgent: async () => { throw new Error("must not read live bindings again"); } },
+    preferences: { get: async () => ({ version: 1 }) }, adaptations: { list: async () => [] }, sanitizeError: String,
+    production: { createRun: async () => { runs += 1; return { runId: "frozen-job", start: async ({ inputData }: any) => { started = inputData; return { status: "running" }; } }; } },
+  };
+  const service = createNovelService(deps);
+  await service.startProductionJob(state.novelId, { goal: "write_chapters", scope: {} });
+  assert.equal(freezes, 1);
+  assert.deepEqual(started.execution.skillBindings, expectedBindings);
+  assert.deepEqual(started.execution.skillVersions, skillVersions);
+  bindings.skills[0]!.version = "new-version";
+  bindings.skills[0]!.agents.length = 0;
+  assert.equal(started.execution.skillBindings.skills[0].version, "volume-planning-v1");
+  assert.deepEqual(started.execution.skillBindings.skills[0].agents, ["novel-agent"]);
+  deps.skills.freezeBindings = async () => ({ version: 1, skills: [] });
+  await assert.rejects(service.startProductionJob(state.novelId, { goal: "write_chapters", scope: {} }), { code: "SKILL_SNAPSHOT_REQUIRED" });
+  assert.equal(runs, 1);
+  deps.skills.freezeBindings = async () => { throw new Error("export must not resolve creative skills"); };
+  await service.startProductionJob(state.novelId, { goal: "export", scope: {} });
+  assert.deepEqual(started.execution.skillBindings, { version: 1, skills: [] });
+});
 
 test("workflow timestamps accept Mastra Date values and stored strings", () => {
   const fallback = "2026-08-31T00:00:00.000Z";
@@ -37,11 +71,11 @@ test("an unreadable persisted active job blocks snapshots and new production ins
   let clearCalls = 0; let createCalls = 0;
   const service = createNovelService({
     novels: {
-      get: async () => state, listFiles: async () => [], readLedger: async () => ({ version: 1, decisions: [], characters: [], worldRules: [], openThreads: [], continuity: [] }),
+      get: async () => state, listFiles: async () => [], pendingProposalIds: async () => [], readLedger: async () => ({ version: 1, decisions: [], characters: [], worldRules: [], openThreads: [], continuity: [] }),
       stateHash: () => "b".repeat(64),
       finishProductionJob: async () => { clearCalls += 1; state.activeJobId = undefined; return state; },
     },
-    skills: { resolveForAgent: async () => [] }, preferences: { get: async () => ({ version: 1 }) }, adaptations: { list: async () => [] },
+    skills: { freezeBindings: async () => frozenBindings() }, preferences: { get: async () => ({ version: 1 }) }, adaptations: { list: async () => [] },
     production: { getWorkflowRunById: async () => { throw new Error("workflow storage temporarily unavailable"); }, createRun: async () => { createCalls += 1; throw new Error("must not run"); } },
     sanitizeError: String,
   } as any);
@@ -74,7 +108,7 @@ test("failed chapter jobs retry from authoritative nextChapter and preserve thei
       finishProductionJob: async (_id: string, jobId: string) => { if (state.activeJobId === jobId) state.activeJobId = undefined; return state; },
       adaptationSetHash: () => "c".repeat(64),
     },
-    skills: { resolveForAgent: async () => [] },
+    skills: { freezeBindings: async () => frozenBindings() },
     preferences: { get: async () => ({ version: 1 }) },
     adaptations: { list: async () => [] },
     production: {
@@ -119,7 +153,7 @@ test("automatic opening keeps its one-time mode when no production run could be 
   for (const filePath of ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml"]) state.files[filePath] = { sha256: "a".repeat(64), version: 1, source: "agent", protected: false, updatedAt: now };
   const service = createNovelService({
     novels: { get: async () => state, stateHash: () => "b".repeat(64) },
-    skills: { resolveForAgent: async () => [] }, preferences: { get: async () => ({ version: 1 }) }, adaptations: { list: async () => [] },
+    skills: { freezeBindings: async () => frozenBindings() }, preferences: { get: async () => ({ version: 1 }) }, adaptations: { list: async () => [] },
     production: { createRun: async () => { throw new Error("storage temporarily unavailable"); } }, sanitizeError: String,
   } as any);
   await assert.rejects(service.startProductionJob(novelId, { goal: "write_chapters", scope: { fromChapter: 1, toChapter: 3 } }), /storage temporarily unavailable/);

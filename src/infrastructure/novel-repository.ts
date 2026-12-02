@@ -115,6 +115,19 @@ export class NovelRepository {
       return Promise.all(Object.entries(state.files).map(async ([filePath, record]) => ({ path: filePath, ...record, size: (await stat(this.filePath(novelId, filePath)).catch(() => ({ size: 0 }))).size })));
     });
   }
+  async pendingProposalIds(novelId: string): Promise<string[]> {
+    return withNovelLock(this.directory(novelId), async () => {
+      const state = await this.get(novelId);
+      const pending: string[] = [];
+      for (const filePath of Object.keys(state.files).filter((filePath) => filePath.startsWith("workspace/proposals/") && filePath.endsWith(".yaml"))) {
+        const content = await readFile(this.filePath(novelId, filePath), "utf8");
+        const proposal = patchProposalSchema.parse(parse(content));
+        if (sha256(content) !== state.files[filePath]!.sha256 || proposal.novelId !== novelId || filePath !== `workspace/proposals/${proposal.id}.yaml`) throw new AppError("PROPOSAL_RECORD_INVALID", "审批记录已变化，请核对作品中的提案文件后重试。", 409, true, undefined, "reread");
+        if (proposal.status === "pending") pending.push(proposal.id);
+      }
+      return pending;
+    });
+  }
   async readProjectFile(novelId: string, relativePath: string, offset = 0, maxChars = 40_000): Promise<FileContent> {
     return withNovelLock(this.directory(novelId), async () => {
       let state = await this.get(novelId);

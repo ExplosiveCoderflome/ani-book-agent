@@ -88,11 +88,11 @@ export function createNovelService(deps: Dependencies) {
     });
   }
   async function projectSnapshot(novelId: string): Promise<ProjectSnapshot> {
-    const [novel, files, ledger] = await Promise.all([deps.novels.get(novelId), deps.novels.listFiles(novelId), deps.novels.readLedger(novelId)]);
+    const [novel, files, ledger, pendingProposalIds] = await Promise.all([deps.novels.get(novelId), deps.novels.listFiles(novelId), deps.novels.readLedger(novelId), deps.novels.pendingProposalIds(novelId)]);
     // The persisted activeJobId is authoritative. If operational storage cannot
     // resolve it, fail the snapshot instead of silently unlocking a second chain.
     const activeJob = novel.activeJobId ? await jobView(novelId, novel.activeJobId) : undefined;
-    return { novel, files, characterStates: ledger.characters, activeJob, availability: availableOperations(novel, activeJob) };
+    return { novel, files, characterStates: ledger.characters, pendingProposalIds, activeJob, availability: availableOperations(novel, activeJob) };
   }
   async function startProductionJob(novelId: string, input: ProductionJobRequest, options: StartOptions = {}): Promise<ProductionJob> {
     if (starting.has(novelId)) throw new AppError("ACTIVE_JOB", "当前作品已有生产任务。", 409, true);
@@ -115,13 +115,15 @@ export function createNovelService(deps: Dependencies) {
       const effectiveInput: ProductionJobRequest = input.goal === "write_chapters"
         ? { ...input, scope: { ...input.scope, fromChapter: state.nextChapter, toChapter: interactionMode === "autonomous_opening" ? 3 : input.scope.toChapter ?? state.nextChapter + 2 } }
         : input;
-      const [resolvedSkills, preferences, adaptationItems] = await Promise.all([
-        Promise.all([deps.skills.resolveForAgent(novelId, "novel-agent"), deps.skills.resolveForAgent(novelId, "novel-critic")]),
+      const [skillBindings, preferences, adaptationItems] = await Promise.all([
+        input.goal === "export" ? Promise.resolve({ version: 1 as const, skills: [] }) : deps.skills.freezeBindings(novelId),
         deps.preferences.get(),
         deps.adaptations.list(novelId),
       ]);
+      const skillVersions = Object.fromEntries(skillBindings.skills.map((skill) => [skill.skillId, skill.version]));
+      const requiredSkills = input.goal === "write_chapters" ? ["volume-planning", "chapter-writing", "critique", "character-planning"] : input.goal === "review_project" ? ["project-review", "critique"] : [];
+      if (requiredSkills.some((id) => !skillVersions[id])) throw new AppError("SKILL_SNAPSHOT_REQUIRED", "当前作品缺少生产所需的创作方法，请检查 Skill 绑定后重新启动。", 409, true, undefined, "replan");
       const run = await deps.production.createRun({ resourceId: novelId });
-      const skillVersions = Object.fromEntries(resolvedSkills.flat().map((skill) => [skill.skillId, skill.versionId]));
       const from = effectiveInput.scope.fromChapter ?? state.nextChapter;
       const to = effectiveInput.scope.toChapter ?? from + 2;
       const adaptationVersions = Object.fromEntries(adaptationItems
@@ -135,7 +137,7 @@ export function createNovelService(deps: Dependencies) {
       const baseStateHash = deps.novels.stateHash(activeState);
       const execution = executionEnvelopeSchema.parse({
         schemaVersion: 1, runId: run.runId, traceId: run.runId, novelId, taskType: input.goal, stage: executionStage(input.goal), novelStateHash: baseStateHash,
-        preferenceVersion: preferences.version, skillVersions, adaptationVersions,
+        preferenceVersion: preferences.version, skillVersions, skillBindings, adaptationVersions,
         adaptationsSha256: Object.keys(adaptationVersions).length ? deps.novels.adaptationSetHash(adaptationVersions) : undefined,
         allowedTools: [], requiresApproval: false, contextBudget: 32_000,
       });

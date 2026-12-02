@@ -7,7 +7,7 @@ import { parse } from "yaml";
 import { AppError } from "../application/errors";
 import { NovelRepository } from "./novel-repository";
 import {
-  assertSkillName, normalizeSkillPath, skillBindingsSchema, skillFileSchema, skillRecordSchema, skillSandboxCapabilitiesSchema,
+  assertSkillName, frozenSkillBindingsSchema, normalizeSkillPath, skillBindingsSchema, skillFileSchema, skillRecordSchema, skillSandboxCapabilitiesSchema,
   skillValidationResultSchema, skillVersionSchema, type SkillBindings, type SkillFile, type SkillRecord,
   type SkillSandboxCapabilities, type SkillValidationResult, type SkillVersion,
 } from "../domain";
@@ -171,7 +171,7 @@ function toVersion(raw: any): SkillVersion {
   return skillVersionSchema.parse({ id: raw.id, skillId: raw.skillId, versionNumber: raw.versionNumber, files, contentHash: app.contentHash ?? sha256(JSON.stringify(files)), changedFields: raw.changedFields ?? [], changeMessage: raw.changeMessage ?? undefined, createdAt: new Date(raw.createdAt).toISOString() });
 }
 function makeYaml(bindings: SkillBindings) {
-  return ["version: 1", "skills:", ...bindings.skills.flatMap((item) => [
+  return ["version: 1", bindings.skills.length ? "skills:" : "skills: []", ...bindings.skills.flatMap((item) => [
     "  - skillId: " + item.skillId,
     "    enabled: " + item.enabled,
     "    version: " + item.version,
@@ -252,12 +252,21 @@ export class SkillRegistryService {
     return rows.versions.map(toVersion);
   }
   async version(id: string, versionId?: string) {
+    if (versionId !== undefined) return toVersion(await this.frozenVersion(id, versionId));
     await this.ensureSeeded();
     const record = await this.skills.getById(id);
     if (!record) throw new AppError("SKILL_NOT_FOUND", "没有找到这个 Skill。", 404, true, undefined, "reread");
-    const raw = versionId ? await this.skills.getVersion(versionId) : record.activeVersionId ? await this.skills.getVersion(record.activeVersionId) : await this.skills.getLatestVersion(id);
+    const raw = record.activeVersionId ? await this.skills.getVersion(record.activeVersionId) : await this.skills.getLatestVersion(id);
     if (!raw || raw.skillId !== id) throw new AppError("SKILL_VERSION_NOT_FOUND", "没有找到这个 Skill 版本。", 404, true, undefined, "reread");
     return toVersion(raw);
+  }
+  private async frozenVersion(id: string, versionId: string) {
+    if (!versionId.trim() || versionId === "latest") throw new AppError("SKILL_VERSION_REQUIRED", "运行中的创作方法缺少固定版本，请重新启动任务。", 409, true, undefined, "replan");
+    await this.init();
+    const version = await this.skills.getVersion(versionId);
+    if (!version || version.skillId !== id) throw new AppError("SKILL_VERSION_NOT_FOUND", "没有找到这个 Skill 的固定版本，请重新启动任务。", 409, true, undefined, "replan");
+    if (!version.tree?.entries?.["SKILL.md"]) throw new AppError("SKILL_RESOURCE_TREE_MISSING", "Skill 固定版本缺少资源清单，请修复后重新启动任务。", 409, true, undefined, "replan");
+    return version;
   }
   async create(input: SkillDraftInput, source: "custom" | "imported" | "derived" = "custom", derivedFrom?: { skillId: string; versionId: string }) {
     await this.ensureSeeded();
@@ -421,23 +430,49 @@ export class SkillRegistryService {
     }
     return this.repository.saveAuthorFile(novelId, "workspace/skill-bindings.yaml", makeYaml(parsed), expectedSha256);
   }
-  async resolveForAgent(novelId: string, agentId: string, taskType?: string) {
+  async freezeBindings(novelId: string): Promise<SkillBindings> {
     const bindings = await this.bindings(novelId);
+    const versions = new Map<string, string>();
+    const frozen: SkillBindings["skills"] = [];
+    for (const binding of bindings.skills.filter((item) => item.enabled)) {
+      const key = JSON.stringify([binding.skillId, binding.version]);
+      let versionId = versions.get(key);
+      if (!versionId) {
+        const record = await this.skills.getById(binding.skillId);
+        if (!record || record.status !== "published") throw new AppError("SKILL_VERSION_NOT_PUBLISHED", "只能启动已发布的创作方法：" + binding.skillId + "。", 409, true, undefined, "replan");
+        const version = await this.frozenVersion(binding.skillId, binding.version === "latest" ? record.activeVersionId ?? "" : binding.version);
+        if (!isPublishedVersion(record, version)) throw new AppError("SKILL_VERSION_NOT_PUBLISHED", "只能启动已发布的 Skill 版本：" + binding.skillId + "。", 409, true, undefined, "replan");
+        versionId = version.id as string;
+        versions.set(key, versionId);
+      }
+      frozen.push({ ...binding, version: versionId });
+    }
+    return frozenSkillBindingsSchema.parse({ version: 1, skills: frozen });
+  }
+  async resolveForAgent(novelId: string, agentId: string, taskType?: string, snapshot?: SkillBindings) {
+    const bindings = snapshot === undefined ? await this.bindings(novelId) : frozenSkillBindingsSchema.parse(snapshot);
     const resolved: Array<{ skillId: string; versionId: string; name: string; description: string }> = [];
     for (const binding of bindings.skills.filter((item) => item.enabled && (!item.agents.length || item.agents.includes(agentId)) && (!taskType || !item.tasks.length || item.tasks.includes(taskType)))) {
+      if (snapshot !== undefined) {
+        const version = await this.frozenVersion(binding.skillId, binding.version);
+        resolved.push({ skillId: binding.skillId, versionId: version.id, name: version.name, description: version.description });
+        continue;
+      }
       const record = await this.skills.getById(binding.skillId); if (!record || record.status !== "published") continue;
       const version = binding.version === "latest" ? await this.skills.getVersion(record.activeVersionId ?? "") : await this.skills.getVersion(binding.version);
       if (version && version.skillId === binding.skillId && isPublishedVersion(record, version)) resolved.push({ skillId: binding.skillId, versionId: version.id, name: version.name, description: version.description });
     }
     return resolved;
   }
-  async workspaceEntries(novelId: string, agentId: string, taskType?: string) {
-    const resolved = await this.resolveForAgent(novelId, agentId, taskType);
-    const entries = await Promise.all(resolved.map(async (item) => {
-      const version = await this.skills.getVersion(item.versionId);
-      return version?.tree ? { dirName: item.skillId, tree: version.tree, versionCreatedAt: version.createdAt } : undefined;
+  async workspaceEntries(novelId: string, agentId: string, taskType?: string, snapshot?: SkillBindings) {
+    const resolved = await this.resolveForAgent(novelId, agentId, taskType, snapshot);
+    return Promise.all(resolved.map(async (item) => {
+      const version = await this.frozenVersion(item.skillId, item.versionId);
+      const hashes = Object.values(version.tree.entries as Record<string, { blobHash: string }>).map((entry) => entry.blobHash);
+      const blobs = await this.blobs.getMany(hashes);
+      if (hashes.some((hash) => !blobs.has(hash))) throw new AppError("SKILL_RESOURCE_NOT_FOUND", "Skill 固定版本缺少资源文件，请修复后重新启动任务。", 409, true, undefined, "replan");
+      return { dirName: item.skillId, tree: version.tree, versionCreatedAt: version.createdAt };
     }));
-    return entries.filter((item): item is NonNullable<typeof item> => Boolean(item));
   }
   sandboxCapabilities(): SkillSandboxCapabilities {
     const configured = process.env.ANI_SKILL_SANDBOX_PROVIDER === "remote";

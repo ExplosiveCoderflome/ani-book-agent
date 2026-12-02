@@ -3,6 +3,8 @@ import { TokenLimiterProcessor, UnicodeNormalizer } from "@mastra/core/processor
 import { Memory } from "@mastra/memory";
 import type { ModelSettingsPort, NovelProjectStore, PreferencesStore } from "../../application/ports";
 import { createTransientModelRetryProcessor } from "../model-retry";
+import { pinnedSkillVersion } from "../skill-loader";
+import type { ExecutionEnvelope } from "../../domain";
 
 const processors = [new UnicodeNormalizer({ stripControlChars: true, preserveEmojis: true, collapseWhitespace: false, trim: false }), new TokenLimiterProcessor({ limit: 32_000, trimMode: "contiguous" })];
 
@@ -41,7 +43,9 @@ export function createNovelAgents(deps: {
     id: "novel-critic", name: "小说独立验收 Critic",
     instructions: async ({ requestContext }) => {
       const versions = requestContext.get("skillVersions") as Record<string, string> | undefined;
-      return `${await deps.readSkill("critique", versions?.critique)}\n\n你只能验收和抽取事实，不调用工具、不修改文件。严格输出调用方 Schema。`;
+      const execution = requestContext.get("execution") as ExecutionEnvelope | undefined;
+      const pinned = execution?.skillVersions ?? versions;
+      return `${await deps.readSkill("critique", pinned === undefined ? undefined : pinnedSkillVersion(pinned, "critique"))}\n\n你只能验收和抽取事实，不调用工具、不修改文件。严格输出调用方 Schema。`;
     },
     workspace: async ({ requestContext }) => deps.workspace(requestContext, "novel-critic"),
     model: async () => (await deps.models.runtimeSelection("critic")).modelConfig,

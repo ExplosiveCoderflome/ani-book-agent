@@ -17,6 +17,12 @@ export async function readSkill(id: string, versionId?: string) {
   if (!entry?.content) throw new AppError("SKILL_NOT_FOUND", "这个创作方法没有可读取的 SKILL.md。", 404, true, undefined, "reread");
   return stripFrontmatter(entry.content);
 }
+export function pinnedSkillVersion(versions: Record<string, string>, id: string) {
+  const version = versions[id];
+  if (!version || version === "latest") throw new AppError("SKILL_SNAPSHOT_REQUIRED", `任务没有锁定创作方法 ${id}，请取消后重新启动。`, 409, true, undefined, "replan");
+  return version;
+}
+export function readPinnedSkill(id: string, versions: Record<string, string>) { return readSkill(id, pinnedSkillVersion(versions, id)); }
 function stripFrontmatter(content: string) {
   if (!content.startsWith("---\n")) return content.trim();
   const end = content.indexOf("\n---\n", 4);

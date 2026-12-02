@@ -31,6 +31,7 @@ export interface NovelProjectStore {
   get(novelId: string): Promise<NovelState>;
   list(): Promise<NovelSummary[]>;
   listFiles(novelId: string): Promise<NovelFileView[]>;
+  pendingProposalIds(novelId: string): Promise<string[]>;
   readProjectFile(novelId: string, relativePath: string, offset?: number, maxChars?: number): Promise<FileContent>;
   search(novelId: string, query: string, limit?: number): Promise<Array<{ path: string; excerpt: string }>>;
   prepareProposal(novelId: string, input: { intent: string; summary: string; changes: PatchProposal["changes"] }): Promise<PatchProposal>;
@@ -140,9 +141,10 @@ export interface SkillCatalogPort {
   rollback(skillId: string, versionId: string): Promise<any>;
   archive(skillId: string): Promise<any>;
   bindings(novelId: string): Promise<SkillBindings>;
+  freezeBindings(novelId: string): Promise<SkillBindings>;
   saveBindings(novelId: string, bindings: SkillBindings, expectedSha256: string): Promise<FileContent>;
-  resolveForAgent(novelId: string, agentId: string, taskType?: string): Promise<Array<{ skillId: string; versionId: string; name: string; description: string }>>;
-  workspaceEntries(novelId: string, agentId: string, taskType?: string): Promise<any[]>;
+  resolveForAgent(novelId: string, agentId: string, taskType?: string, snapshot?: SkillBindings): Promise<Array<{ skillId: string; versionId: string; name: string; description: string }>>;
+  workspaceEntries(novelId: string, agentId: string, taskType?: string, snapshot?: SkillBindings): Promise<any[]>;
   sandboxCapabilities(): SkillSandboxCapabilities;
 }
 export interface SkillCatalogStore extends SkillCatalogPort {}

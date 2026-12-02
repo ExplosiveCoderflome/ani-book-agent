@@ -2,7 +2,7 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { AppError } from "../../application/errors";
 import type { NovelAgentStore, ReferenceLibraryStore, SkillCatalogPort } from "../../application/ports";
-import { novelStateSchema, patchChangeSchema, patchProposalSchema, productionJobRequestSchema, productionJobSchema, type ProductionJob, type ProductionJobRequest } from "../../domain";
+import { executionEnvelopeSchema, novelStateSchema, patchChangeSchema, patchProposalSchema, productionJobRequestSchema, productionJobSchema, type ProductionJob, type ProductionJobRequest } from "../../domain";
 
 const errorSchema = z.object({ code: z.string(), message: z.string(), recoverable: z.boolean(), nextAction: z.enum(["retry", "reread", "author_approval", "replan"]).optional() });
 const failedSchema = z.object({ ok: z.literal(false), error: errorSchema });
@@ -54,7 +54,10 @@ export function createProjectTools(deps: {
     outputSchema: z.union([z.object({ ok: z.literal(true), id: z.string(), content: z.string() }), failedSchema]),
     execute: async (input, context) => { try {
       const id = novelId(context); const taskType = context.requestContext.get("taskType");
-      const allowed = await deps.skills.resolveForAgent(id, "novel-agent", typeof taskType === "string" ? taskType : undefined);
+      const rawExecution = context.requestContext.get("execution");
+      const execution = rawExecution === undefined ? undefined : executionEnvelopeSchema.parse(rawExecution);
+      if ((execution || context.requestContext.get("skillVersions") !== undefined) && (!execution?.skillBindings || execution.novelId !== id)) throw new AppError("SKILL_SNAPSHOT_REQUIRED", "此任务缺少有效的创作方法快照，请取消后重新启动。", 409, true, undefined, "replan");
+      const allowed = await deps.skills.resolveForAgent(id, "novel-agent", typeof taskType === "string" ? taskType : undefined, execution?.skillBindings);
       const selected = allowed.find((item) => item.skillId === input.id || item.name === input.id);
       if (!selected) throw new AppError("SKILL_NOT_ALLOWED", "当前作品没有启用这个创作方法。", 403, true, undefined, "reread");
       return { ok: true as const, id: selected.skillId, content: await deps.readSkill(selected.skillId, selected.versionId) };

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import { stringify } from "yaml";
 
 const novelId = "11111111-1111-4111-8111-111111111111";
@@ -531,7 +531,7 @@ test("writing workspace restores protected draft, suspended job and line diff", 
   const file = { path: "chapters/chapter-002.md", sha256: sha, version: 2, source: "author", protected: true, updatedAt: now, size: 31, content: "# 第二章\n主角转身离开。" };
   const character = { path: "book/characters/sidekick.md", sha256: "f".repeat(64), version: 1, source: "agent", protected: false, updatedAt: now, size: 25, content: "# 阿宁\n\n- 叙事功能：搭档。" };
   const job = { id: "job-1", novelId, goal: "write_chapters", scope: { fromChapter: 2, toChapter: 4 }, status: "awaiting_author", cursor: 2, baseStateHash: "b".repeat(64), createdAt: now, updatedAt: now };
-  const snapshot = { novel: { schemaVersion: 2, novelId, title: "雾港来信", phase: "writing", currentVolume: 1, nextChapter: 2, activeJobId: job.id, approvalMode: "milestone", files: { [file.path]: file, [character.path]: character }, appliedProposalIds: [], updatedAt: now }, files: [file, character], characterStates: [{ id: "hero", name: "林默", role: "主角", goal: "找到失踪的师父", state: "负伤停留在雾港", knowledge: ["旧码头下面有密道"], relationships: ["阿宁：互相试探"] }], activeJob: job, availability: { allowedOperations: [], blockers: [{ code: "ACTIVE_JOB", message: "当前作品已有生产任务。" }], activeJob: job } };
+  const snapshot = { novel: { schemaVersion: 2, novelId, title: "雾港来信", phase: "writing", currentVolume: 1, nextChapter: 2, activeJobId: job.id, approvalMode: "milestone", files: { [file.path]: file, [character.path]: character }, appliedProposalIds: [], updatedAt: now }, files: [file, character], pendingProposalIds: [proposal.id], characterStates: [{ id: "hero", name: "林默", role: "主角", goal: "找到失踪的师父", state: "负伤停留在雾港", knowledge: ["旧码头下面有密道"], relationships: ["阿宁：互相试探"] }], activeJob: job, availability: { allowedOperations: [], blockers: [{ code: "ACTIVE_JOB", message: "当前作品已有生产任务。" }], activeJob: job } };
   await routeJson(page, (url) => {
     if (url.pathname.endsWith("/bootstrap")) return { body: bootstrap };
     if (url.pathname.endsWith("/snapshot")) return { body: snapshot };
@@ -554,6 +554,98 @@ test("writing workspace restores protected draft, suspended job and line diff", 
   await page.getByRole("button", { name: /待审批提案 · 收紧第二章转折/ }).click();
   await expect(page.getByRole("heading", { name: "收紧第二章转折" })).toBeVisible();
   await expect(page.locator(".writing-main")).toHaveCSS("grid-template-columns", "390px");
+});
+
+for (const phase of ["writing", "discovery"] as const) test(`proposal rejection persists after retry and refresh (${phase})`, async ({ page }) => {
+  const pending = phase === "discovery" ? { ...proposal, summary: "确认开书蓝图", changes: [{ operation: "create", path: "book/blueprint.md", content: "# 新蓝图" }] } : proposal;
+  const message = { id: "pending-proposal-message", role: "assistant", content: { parts: [{ type: "tool-propose_patch", toolName: "propose_patch", toolCallId: "pending-proposal-call", state: "output-available", input: {}, output: { ok: true, proposal: pending } }] } };
+  const file = { path: phase === "discovery" ? "workspace/ideas.md" : "chapters/chapter-002.md", sha256: sha, version: 1, source: "author", protected: true, updatedAt: now, size: 18, content: "# 作者原稿\n保留这份内容。" };
+  let pendingProposalIds = [pending.id];
+  const requests: Array<{ route: Route; body: unknown }> = [];
+  await routeJson(page, (url) => {
+    if (url.pathname.endsWith("/bootstrap")) return { body: bootstrap };
+    if (url.pathname.endsWith("/snapshot")) return { body: { novel: { schemaVersion: 2, novelId, title: "拒绝持久化", phase, currentVolume: 1, nextChapter: 2, approvalMode: "milestone", files: { [file.path]: file }, appliedProposalIds: [], updatedAt: now }, files: [file], characterStates: [], pendingProposalIds, availability: { allowedOperations: [], blockers: [] } } };
+    if (url.pathname.endsWith("/chat")) return { body: { messages: [message] } };
+    if (url.pathname.endsWith("/files/content")) return { body: file };
+    if (url.pathname.endsWith("/market-radar")) return { body: { history: [], summaryCurrent: false } };
+    return { status: 404, body: { error: { message: "未模拟接口" } } };
+  });
+  await page.route("**/proposals/reject", (route) => { requests.push({ route, body: route.request().postDataJSON() }); });
+  await page.goto(`/novels/${novelId}`);
+  const panel = page.locator(".proposal-review");
+  const approve = panel.getByRole("button", { name: phase === "discovery" ? "确认蓝图并规划第一卷" : "批准修改", exact: true });
+  const reject = panel.getByRole("button", { name: phase === "discovery" ? "继续讨论" : "拒绝", exact: true });
+  await expect(panel.getByRole("heading", { name: pending.summary })).toBeVisible();
+  await reject.click();
+  await expect.poll(() => requests.length).toBe(1);
+  expect(requests[0]!.body).toEqual(pending);
+  await expect(approve).toBeDisabled();
+  await expect(reject).toBeDisabled();
+  await requests[0]!.route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: { message: "拒绝决定没有保存，请重试。" } }) });
+  await expect(page.getByText("拒绝决定没有保存，请重试。", { exact: true })).toBeVisible();
+  await expect(panel.getByRole("heading", { name: pending.summary })).toBeVisible();
+  await expect(approve).toBeEnabled();
+  await expect(reject).toBeEnabled();
+  await reject.click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(requests[1]!.body).toEqual(pending);
+  await expect(approve).toBeDisabled();
+  await expect(reject).toBeDisabled();
+  pendingProposalIds = [];
+  await requests[1]!.route.fulfill({ contentType: "application/json", body: JSON.stringify({ ...pending, status: "rejected" }) });
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator(".pending-proposal-return")).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator(".project-heading strong")).toHaveText("拒绝持久化");
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator(".pending-proposal-return")).toHaveCount(0);
+  expect(requests).toHaveLength(2);
+});
+
+test("failed chat refreshes a newly persisted proposal after its final error", async ({ page }) => {
+  const message = { id: "saved-before-error", role: "assistant", content: { parts: [{ type: "tool-propose_patch", toolName: "propose_patch", toolCallId: "saved-before-error-call", state: "output-available", input: {}, output: { ok: true, proposal } }] } };
+  const file = { path: "chapters/chapter-002.md", sha256: sha, version: 1, source: "author", protected: true, updatedAt: now, size: 18, content: "# 第二章\n作者原稿。" };
+  let saved = false; let snapshotRequests = 0; let command: Route | undefined;
+  await routeJson(page, (url) => {
+    if (url.pathname.endsWith("/bootstrap")) return { body: bootstrap };
+    if (url.pathname.endsWith("/snapshot")) {
+      snapshotRequests += 1;
+      return { body: { novel: { schemaVersion: 2, novelId, title: "聊天失败后提案", phase: "writing", currentVolume: 1, nextChapter: 2, approvalMode: "milestone", files: { [file.path]: file }, appliedProposalIds: [], updatedAt: now }, files: [file], characterStates: [], pendingProposalIds: saved ? [proposal.id] : [], availability: { allowedOperations: [], blockers: [] } } };
+    }
+    if (url.pathname.endsWith("/chat")) return { body: { messages: saved ? [message] : [] } };
+    if (url.pathname.endsWith("/files/content")) return { body: file };
+    return { status: 404, body: { error: { message: "未模拟接口" } } };
+  });
+  await page.route("**/api/**", async (route) => {
+    if (route.request().postData()?.includes("请提出章节修订")) command = route;
+    else await route.fulfill({ status: 204 });
+  });
+  await page.goto(`/novels/${novelId}`);
+  await expect(page.locator(".project-heading strong")).toHaveText("聊天失败后提案");
+  await page.getByPlaceholder("描述想法，或让 Agent 继续……").fill("请提出章节修订");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect.poll(() => Boolean(command)).toBe(true);
+  await expect.poll(() => snapshotRequests).toBeGreaterThan(1);
+  saved = true;
+  await command!.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: { message: "工具完成后模型失败。" } }) });
+  await expect(page.getByRole("button", { name: "重试本次操作", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+  await expect(page.locator(".proposal-review").getByRole("heading", { name: proposal.summary })).toBeVisible();
+});
+
+test("proposal restoration requires the authoritative pending whitelist", async ({ page }) => {
+  const message = { id: "legacy-proposal-message", role: "assistant", content: { parts: [{ type: "tool-propose_patch", toolName: "propose_patch", toolCallId: "legacy-proposal-call", state: "output-available", input: {}, output: { ok: true, proposal } }] } };
+  await routeJson(page, (url) => {
+    if (url.pathname.endsWith("/bootstrap")) return { body: bootstrap };
+    if (url.pathname.endsWith("/snapshot")) return { body: { novel: { schemaVersion: 2, novelId, title: "旧提案恢复", phase: "writing", currentVolume: 1, nextChapter: 2, approvalMode: "milestone", files: {}, appliedProposalIds: [], updatedAt: now }, files: [], characterStates: [], availability: { allowedOperations: [], blockers: [] } } };
+    if (url.pathname.endsWith("/chat")) return { body: { messages: [message] } };
+    return { status: 404, body: { error: { message: "未模拟接口" } } };
+  });
+  await page.goto(`/novels/${novelId}`);
+  await expect(page.locator(".project-heading strong")).toHaveText("旧提案恢复");
+  await expect(page.locator(".message .tool-card")).toBeVisible();
+  await expect(page.locator(".proposal-review")).toHaveCount(0);
+  await expect(page.locator(".pending-proposal-return")).toHaveCount(0);
 });
 
 test("failed production job keeps retry and dismiss actions after workspace restore", async ({ page }) => {

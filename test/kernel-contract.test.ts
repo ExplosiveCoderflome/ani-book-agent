@@ -42,7 +42,7 @@ test("character planning separates long-term design from committed facts", async
     assert.match(contract, /(?:不得|绝不能)写成.*id.*type.*note.*对象/s);
   }
   assert.match(workflow, /角色档案（长期设计，不代表已经发生）/);
-  assert.match(workflow, /readSkill\("critique"/);
+  assert.match(workflow, /readPinnedSkill\("critique"/);
 });
 
 test("discovery skill calibrates preferences before three serial web-fiction candidates", async () => {
