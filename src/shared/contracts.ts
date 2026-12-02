@@ -1,10 +1,10 @@
 import { z } from "zod";
-export { MAX_REFERENCE_TOKEN_BUDGET, MIN_REFERENCE_TOKEN_BUDGET, patchProposalSchema, referenceAnalysisFieldLabels } from "../domain";
+export { MAX_REFERENCE_TOKEN_BUDGET, MIN_REFERENCE_TOKEN_BUDGET, patchProposalSchema, referenceAnalysisFieldLabels, storyPlanSchema } from "../domain";
 export type {
   ChapterParserConfig, ChapterPattern, ChapterPatternSuggestion, ChapterRange, DeconstructionFocus, DeconstructionMode, FileContent,
   MarketRadarRun, MarketRadarSnapshot, MarketRadarSummary, NovelFileView, NovelSummary, PatchProposal, ProductionJob, ProductionJobRequest,
   ProjectSnapshot, ReferenceAdaptation, ReferenceAnalysisPreset, ReferenceCharacterProfile, ReferenceJob, ReferenceSection, ReferenceState,
-  ReferenceStructureRadar, TokenEstimate,
+  ReferenceStructureRadar, StoryPlan, TokenEstimate,
 } from "../domain";
 
 export const modelProfileNameSchema = z.enum(["chat", "writer", "critic", "analysis"]);

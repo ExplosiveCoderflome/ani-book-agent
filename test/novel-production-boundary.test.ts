@@ -8,7 +8,7 @@ import { executionEnvelopeSchema } from "../src/domain";
 import { NovelRepository } from "../src/infrastructure/novel-repository";
 import { bindSkillCatalog } from "../src/mastra/skill-loader";
 import { createNovelProductionWorkflow, productionWorkflowInputSchema } from "../src/mastra/workflows/novel-production-workflow";
-import { acceptedReview, openingChanges, planningChanges } from "./novel-test-fixture";
+import { acceptedReview, chapterCardsFixture, openingChanges, planningChanges, storyPlanFixture } from "./novel-test-fixture";
 
 test("the production step uses the commit boundary for planning consent, accepted chapters and late cancellation", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "ani-production-boundary-"));
@@ -17,7 +17,7 @@ test("the production step uses the commit boundary for planning consent, accepte
     await rm(root, { recursive: true, force: true });
   });
   const novels = new NovelRepository(root);
-  const skillVersions = Object.fromEntries(["volume-planning", "chapter-writing", "critique", "character-planning", "project-review"].map((id) => [id, id + "-v1"]));
+  const skillVersions = Object.fromEntries(["blueprint", "volume-planning", "chapter-writing", "critique", "character-planning", "project-review"].map((id) => [id, id + "-v1"]));
   const skillBindings = { version: 1 as const, skills: Object.entries(skillVersions).map(([skillId, version]) => ({ skillId, version, enabled: true, agents: [], tasks: [] })) };
   const skillReads: string[] = [];
   bindSkillCatalog({ version: async (id: string, version: string) => {
@@ -35,9 +35,10 @@ test("the production step uses the commit boundary for planning consent, accepte
     models: { runtimeSelection: async () => ({ parameters: {} }) } as any,
     novelAgent: { generate: async (_prompt, options) => {
       if (options.requestContext.get("stage") === "planning") {
+        if (options.requestContext.get("planningKind") === "story-plan") return { object: storyPlanFixture() };
         planningCalls += 1;
         const changes = planningChanges(planningTo);
-        return { object: { plan: changes[0]!.content + "\n场景要求：" + "用具体行动展现主角的目标、阻力和选择。".repeat(12), curve: parse(changes[1]!.content) } };
+        return { object: { chapters: chapterCardsFixture(1, planningTo), curve: parse(changes[1]!.content) } };
       }
       proseCalls += 1;
       await waitForWriter?.();
@@ -58,7 +59,7 @@ test("the production step uses the commit boundary for planning consent, accepte
     const state = await novels.claimProductionJob(novel.novelId, jobId, { goal: "write_chapters", scope }, interactionMode);
     const baseStateHash = novels.stateHash(state);
     const execution = executionEnvelopeSchema.parse({ schemaVersion: 1, runId: jobId, traceId: jobId, novelId: novel.novelId, taskType: "write_chapters", stage: "planning", novelStateHash: baseStateHash, preferenceVersion: 0, skillVersions, skillBindings, allowedTools: [], requiresApproval: true, contextBudget: 32_000 });
-    return productionWorkflowInputSchema.parse({ novelId: novel.novelId, jobId, goal: "write_chapters", scope, interactionMode, baseStateHash, execution, tensionCurveRequired: true });
+    return productionWorkflowInputSchema.parse({ novelId: novel.novelId, jobId, goal: "write_chapters", scope, interactionMode, baseStateHash, execution, tensionCurveRequired: true, storyPlanningVersion: 1 });
   }
   const execute = (inputData: ReturnType<typeof productionWorkflowInputSchema.parse>, resume = false, signal = new AbortController().signal) => step.execute({
     inputData, runId: inputData.jobId, abortSignal: signal,
@@ -99,6 +100,15 @@ test("the production step uses the commit boundary for planning consent, accepte
     await assert.rejects(execute(input), /缺少创作方法快照/);
     assert.equal(planningCalls + proseCalls, calls);
     assert.equal((await novels.get(input.novelId)).nextChapter, 1);
+  });
+
+  await t.test("legacy writing runs without a story-planning contract stop before any generation", async () => {
+    const input = await start("legacy-story-job");
+    delete input.storyPlanningVersion;
+    const calls = planningCalls + proseCalls;
+    await assert.rejects(execute(input), /缺少全书主线规划合同/);
+    assert.equal(planningCalls + proseCalls, calls);
+    assert.equal((await novels.get(input.novelId)).files["book/story-plan.yaml"], undefined);
   });
 
   await t.test("project review reads the envelope version instead of the legacy top-level map", async () => {

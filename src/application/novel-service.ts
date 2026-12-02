@@ -74,9 +74,11 @@ export function createNovelService(deps: Dependencies) {
     const suspended = Object.values(state.steps ?? {}).map((raw: any) => Array.isArray(raw) ? raw.at(-1) : raw).find((step: any) => step?.suspendPayload)?.suspendPayload as Record<string, unknown> | undefined;
     const novel = await deps.novels.get(novelId);
     const jobStatus = status(state.status);
+    let scope = payload.goal === "write_chapters" && novel.productionAuthorization?.jobId === jobId ? novel.productionAuthorization.scope : payload.scope ?? {};
+    if (payload.goal === "write_chapters" && jobStatus === "completed" && Number.isInteger(result.completedThrough) && Number(result.completedThrough) >= (scope.fromChapter ?? 1)) scope = { ...scope, toChapter: Math.min(scope.toChapter ?? Number(result.completedThrough), Number(result.completedThrough)) };
     const timestamp = new Date().toISOString();
     return productionJobSchema.parse({
-      id: jobId, novelId, goal: payload.goal ?? "write_chapters", scope: payload.scope ?? {}, brief: payload.brief, status: jobStatus,
+      id: jobId, novelId, goal: payload.goal ?? "write_chapters", scope, brief: payload.brief, status: jobStatus,
       interactionMode: payload.interactionMode ?? "standard", retryOf: payload.retryOf, attempt: payload.attempt ?? 1,
       cursor: typeof suspended?.chapter === "number" ? suspended.chapter : payload.goal === "write_chapters" && ["running", "failed"].includes(jobStatus) ? novel.nextChapter : undefined,
       checkpoint: suspended?.checkpoint === "curve_confirmation" ? "curve_confirmation" : suspended ? "chapter_review" : undefined,
@@ -121,19 +123,20 @@ export function createNovelService(deps: Dependencies) {
         deps.adaptations.list(novelId),
       ]);
       const skillVersions = Object.fromEntries(skillBindings.skills.map((skill) => [skill.skillId, skill.version]));
-      const requiredSkills = input.goal === "write_chapters" ? ["volume-planning", "chapter-writing", "critique", "character-planning"] : input.goal === "review_project" ? ["project-review", "critique"] : [];
+      const requiredSkills = input.goal === "write_chapters" ? ["blueprint", "volume-planning", "chapter-writing", "critique", "character-planning"] : input.goal === "review_project" ? ["project-review", "critique"] : [];
       if (requiredSkills.some((id) => !skillVersions[id])) throw new AppError("SKILL_SNAPSHOT_REQUIRED", "当前作品缺少生产所需的创作方法，请检查 Skill 绑定后重新启动。", 409, true, undefined, "replan");
       const run = await deps.production.createRun({ resourceId: novelId });
-      const from = effectiveInput.scope.fromChapter ?? state.nextChapter;
-      const to = effectiveInput.scope.toChapter ?? from + 2;
-      const adaptationVersions = Object.fromEntries(adaptationItems
-        .filter(({ adaptation }) => adaptation.status === "approved" && adaptation.scope.fromChapter <= to && adaptation.scope.toChapter >= from)
-        .map(({ adaptation, file }) => [adaptation.id, file.sha256]));
       const createdAt = new Date().toISOString();
       const attempt = options.attempt ?? 1;
       const expectedStateHash = deps.novels.stateHash(await deps.novels.get(novelId));
       const activeState = await deps.novels.claimProductionJob(novelId, run.runId, effectiveInput, interactionMode, { expectedStateHash, previousJob });
       activatedJobId = run.runId;
+      const grantedScope = activeState.productionAuthorization?.scope ?? effectiveInput.scope;
+      const from = grantedScope.fromChapter ?? state.nextChapter;
+      const to = grantedScope.toChapter ?? from + 2;
+      const adaptationVersions = Object.fromEntries(adaptationItems
+        .filter(({ adaptation }) => adaptation.status === "approved" && adaptation.scope.fromChapter <= to && adaptation.scope.toChapter >= from)
+        .map(({ adaptation, file }) => [adaptation.id, file.sha256]));
       const baseStateHash = deps.novels.stateHash(activeState);
       const execution = executionEnvelopeSchema.parse({
         schemaVersion: 1, runId: run.runId, traceId: run.runId, novelId, taskType: input.goal, stage: executionStage(input.goal), novelStateHash: baseStateHash,
@@ -141,7 +144,7 @@ export function createNovelService(deps: Dependencies) {
         adaptationsSha256: Object.keys(adaptationVersions).length ? deps.novels.adaptationSetHash(adaptationVersions) : undefined,
         allowedTools: [], requiresApproval: false, contextBudget: 32_000,
       });
-      void run.start({ inputData: { novelId, jobId: run.runId, goal: effectiveInput.goal, scope: effectiveInput.scope, brief: effectiveInput.brief, baseStateHash, skillVersions, execution, tensionCurveRequired: true, interactionMode, retryOf: options.retryOf, attempt } })
+      void run.start({ inputData: { novelId, jobId: run.runId, goal: effectiveInput.goal, scope: grantedScope, brief: effectiveInput.brief, baseStateHash, skillVersions, execution, storyPlanningVersion: 1, tensionCurveRequired: true, interactionMode, retryOf: options.retryOf, attempt } })
         .then(async (result: any) => {
           const outcome = result?.status ?? result?.result?.status;
           if (["success", "completed", "failed", "canceled"].includes(outcome)) await deps.novels.finishProductionJob(novelId, run.runId, outcome === "success" ? "completed" : outcome).catch(() => undefined);
@@ -150,7 +153,7 @@ export function createNovelService(deps: Dependencies) {
           await deps.novels.finishProductionJob(novelId, run.runId, "failed").catch(() => undefined);
           console.warn("小说生产任务失败", { runId: run.runId, message: deps.sanitizeError(error) });
         });
-      return productionJobSchema.parse({ id: run.runId, novelId, goal: effectiveInput.goal, scope: effectiveInput.scope, brief: effectiveInput.brief, interactionMode, retryOf: options.retryOf, attempt, status: "running", baseStateHash, createdAt, updatedAt: createdAt });
+      return productionJobSchema.parse({ id: run.runId, novelId, goal: effectiveInput.goal, scope: grantedScope, brief: effectiveInput.brief, interactionMode, retryOf: options.retryOf, attempt, status: "running", baseStateHash, createdAt, updatedAt: createdAt });
     } catch (error) {
       if (activatedJobId) await deps.novels.finishProductionJob(novelId, activatedJobId, "failed").catch(() => undefined);
       throw error;

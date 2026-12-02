@@ -2,11 +2,12 @@ import { RequestContext } from "@mastra/core/request-context";
 import { createStep, createWorkflow } from "@mastra/core/workflows";
 import { z } from "zod";
 import { parse, stringify } from "yaml";
-import { criticResultSchema, executionEnvelopeSchema, productionInteractionModeSchema, productionJobRequestSchema, volumeTensionCurveSchema, volumeTensionPath, volumeTensionPointSchema, type CriticResult, type ExecutionEnvelope, type ProductionJobRequest, type ReferenceAdaptation } from "../../domain";
+import { STORY_PLAN_PATH, chapterCardSchema, criticResultSchema, executionEnvelopeSchema, productionInteractionModeSchema, productionJobRequestSchema, renderChapterCards, storyPlanSchema, validateChapterCards, volumeForChapter, volumeTensionCurveSchema, volumeTensionPath, volumeTensionPointSchema, type CriticResult, type ExecutionEnvelope, type NovelState, type ProductionJobRequest, type ReferenceAdaptation, type StoryPlan } from "../../domain";
 import type { CreativeAgentPort, ModelSettingsPort, NovelWorkflowStore } from "../../application/ports";
 import { generateWithGuard } from "../generation-guard";
 import { readPinnedSkill } from "../skill-loader";
 import { generateStructuredOutput, structuredOutputOptions } from "../structured-output";
+import { storyPlanContext } from "./story-plan-context";
 
 export const productionWorkflowInputSchema = productionJobRequestSchema.extend({
   novelId: z.string().uuid(), jobId: z.string(),
@@ -14,6 +15,7 @@ export const productionWorkflowInputSchema = productionJobRequestSchema.extend({
   skillVersions: z.record(z.string(), z.string()).default({}),
   execution: executionEnvelopeSchema.optional(),
   tensionCurveRequired: z.boolean().default(false),
+  storyPlanningVersion: z.literal(1).optional(),
   interactionMode: productionInteractionModeSchema.default("standard"),
   retryOf: z.string().optional(),
   attempt: z.number().int().positive().default(1),
@@ -22,7 +24,7 @@ const resumeSchema = z.object({ action: z.enum(["continue", "revise", "cancel"])
 const suspendSchema = z.object({ jobId: z.string(), checkpoint: z.enum(["curve_confirmation", "chapter_review"]).default("chapter_review"), chapter: z.number().int().positive(), summary: z.string(), issues: criticResultSchema.shape.issues });
 const outputSchema = z.object({ status: z.enum(["completed", "canceled"]), novelId: z.string().uuid(), jobId: z.string(), completedThrough: z.number().int().nonnegative(), exportPath: z.string().optional(), reportPath: z.string().optional() });
 const generatedVolumePlanSchema = z.object({
-  plan: z.string().min(200).max(100_000),
+  chapters: z.array(chapterCardSchema).min(1).max(5),
   curve: z.object({ title: z.string().min(1).max(120), points: z.array(volumeTensionPointSchema.extend({ source: z.literal("ai"), locked: z.literal(false) })).min(1).max(500) }),
 });
 export const projectReviewResultSchema = z.object({
@@ -129,9 +131,60 @@ async function assertAdaptationVersions(execution: ExecutionEnvelope) {
   if (Object.entries(expected).some(([id, sha]) => current.get(id) !== sha)) throw new Error("仿写提案已经变化，请重新启动生产任务");
 }
 
-async function ensureVolumePlan(execution: ExecutionEnvelope, fromChapter: number, toChapter: number, parentAbortSignal?: AbortSignal) {
+async function existingStoryConstraints(state: NovelState) {
+  const curvePaths = Object.keys(state.files).filter((path) => /^volumes\/volume-\d{3}-tension\.yaml$/.test(path)).sort();
+  const currentPlanPath = `volumes/volume-${String(state.currentVolume).padStart(3, "0")}.md`;
+  const previousPath = state.nextChapter > 1 ? `chapters/chapter-${String(state.nextChapter - 1).padStart(3, "0")}.md` : undefined;
+  const [curves, currentPlan, previous] = await Promise.all([
+    Promise.all(curvePaths.map((path) => repository.readProjectFile(state.novelId, path, 0, 500_000))),
+    state.files[currentPlanPath] ? repository.readProjectFile(state.novelId, currentPlanPath, 0, 1_000_000).then((file) => ({ ...file, content: file.content.slice(-24_000) })) : undefined,
+    previousPath && state.files[previousPath] ? repository.readProjectFile(state.novelId, previousPath, 0, 16_000) : undefined,
+  ]);
+  const boundaries = curves.map((file) => {
+    const curve = volumeTensionCurveSchema.parse(parse(file.content));
+    const stableEnd = Math.min(curve.chapterRange.to, state.nextChapter - 1);
+    return { volume: curve.volume, title: curve.title, existingTargetRange: curve.chapterRange, stableChapterRange: stableEnd >= curve.chapterRange.from ? { from: curve.chapterRange.from, to: stableEnd } : undefined };
+  });
+  return {
+    text: `当前卷号 currentVolume=${state.currentVolume}，下一待写章节 nextChapter=${state.nextChapter}。\n已登记分卷曲线的历史边界：\n${stringify(boundaries, { lineWidth: 0 })}\n只有 stableChapterRange 是已提交章节的卷归属，必须完整保留；existingTargetRange 含未写的旧批次目标，其终点不是整卷结尾承诺。当前待写章仍须属于 currentVolume，不可为新规划重分已提交章节。${currentPlan ? `\n\n当前卷已有作者章节卡（只读片段，不得覆盖）：\n${currentPlan.content}` : ""}${previous ? `\n\n上一章稳定正文（只用于尊重既成结果）：\n${previous.content}` : ""}`,
+    basis: Object.fromEntries([...curves, ...(currentPlan ? [currentPlan] : []), ...(previous ? [previous] : [])].map((file) => [file.path, file.sha256])),
+  };
+}
+
+async function ensureStoryPlan(execution: ExecutionEnvelope, brief?: string, parentAbortSignal?: AbortSignal) {
+  const state = await repository.get(execution.novelId);
+  const blueprint = await repository.readProjectFile(execution.novelId, "book/blueprint.md", 0, 80_000);
+  if (state.files[STORY_PLAN_PATH]) {
+    const file = await repository.readProjectFile(execution.novelId, STORY_PLAN_PATH, 0, 500_000);
+    const plan = storyPlanSchema.parse(parse(file.content));
+    if (plan.basis.blueprintSha256 !== blueprint.sha256) throw new Error("全书主线的蓝图依据已经变化，请通过作者审批更新主线后重新启动；不会覆盖已有规划。");
+    return { plan, file };
+  }
+  const [ledger, bookCurve, characters, skill, history] = await Promise.all([
+    repository.readProjectFile(execution.novelId, "book/ledger.yaml", 0, 50_000),
+    repository.readProjectFile(execution.novelId, "book/tension-curve.yaml", 0, 30_000),
+    readCharacterAssets(execution.novelId, Object.keys(state.files)),
+    readPinnedSkill("blueprint", execution.skillVersions),
+    existingStoryConstraints(state),
+  ]);
+  const context = requestContext(execution, "writer", "planning");
+  context.set("planningKind", "story-plan");
+  const generated = await generateValidatedStructure({
+    schema: storyPlanSchema, label: "全书主线规划", agent: novelAgent, context, selected: await settings("writer", 10_000), parentAbortSignal,
+    prompt: `${skill}\n\n执行命名合同 story-plan.v1：从已确认蓝图生成覆盖整本书的阶段、关键事件与转折、分卷目标，不生成章节正文。${brief?.trim() ? `\n\n作者本次规划要求（包括明确的全书体量与方向）：\n${brief.trim()}\n本次要求不能改变已成立历史、作者保护内容或扩大正文授权；全自动开书的正文仍只授权前三章。` : ""}\n\n作品蓝图：\n${blueprint.content}\n\n全书张力方向：\n${bookCurve.content}\n\n角色长期设计：\n${characters.text}\n\n连续性账本（只有这里已经成立的记录才是当前事实）：\n${ledger.content}\n\n旧书已有资产约束：\n${history.text}\n\n当前已稳定至第 ${state.nextChapter - 1} 章。若已有正文，先尊重账本中的既成结果，再规划未来；计划中的结果不是事实。总章数应符合作者已明确的体量要求及蓝图的故事发动机与终局，不能因为本次只写前三章而把全书缩成三章。阶段与分卷必须从第1章连续覆盖至totalChapters；每个关键事件必须写明因果、转折、结果与前置event ID，分卷明确目标、主要冲突、兑现与卷末牵引并引用事件。输出严格匹配Schema，schemaVersion=1，basis.blueprintSha256=${blueprint.sha256}。`,
+  });
+  const plan = storyPlanSchema.parse({ ...generated, basis: { blueprintSha256: blueprint.sha256 } });
+  const basis = { ...characters.basis, ...history.basis, ...Object.fromEntries([blueprint, ledger, bookCurve].map((file) => [file.path, file.sha256])) };
+  parentAbortSignal?.throwIfAborted();
+  await repository.commitStoryPlan(execution.novelId, execution.runId, plan, basis);
+  return { plan, file: await repository.readProjectFile(execution.novelId, STORY_PLAN_PATH, 0, 500_000) };
+}
+
+async function ensureVolumePlan(execution: ExecutionEnvelope, story: { plan: StoryPlan; file: { path: string; sha256: string } }, fromChapter: number, toChapter: number, parentAbortSignal?: AbortSignal) {
   const { novelId, skillVersions } = execution;
   const state = await repository.get(novelId);
+  const storyVolume = volumeForChapter(story.plan, fromChapter);
+  if (!storyVolume || storyVolume.volume !== state.currentVolume || toChapter > storyVolume.toChapter) throw new Error("当前章节范围与全书分卷不一致，请重新读取作品进度。");
   const volumePath = `volumes/volume-${String(state.currentVolume).padStart(3, "0")}.md`;
   const curvePath = volumeTensionPath(state.currentVolume);
   const [existingPlan, existingCurveFile] = await Promise.all([
@@ -139,6 +192,8 @@ async function ensureVolumePlan(execution: ExecutionEnvelope, fromChapter: numbe
     state.files[curvePath] ? repository.readProjectFile(novelId, curvePath, 0, 500_000) : undefined,
   ]);
   const existingCurve = existingCurveFile ? volumeTensionCurveSchema.parse(parse(existingCurveFile.content)) : undefined;
+  if (existingCurve && existingCurve.basis.storyPlanSha256 !== story.file.sha256) throw new Error("已有卷计划或曲线缺少当前全书主线依据，请通过作者审批补齐关联后重新启动。");
+  for (const chapter of chapterPlanNumbers(existingPlan?.content ?? "").filter((chapter) => chapter >= fromChapter && chapter <= toChapter)) validateChapterCards(existingPlan!.content, story.plan, story.file.sha256, chapter, chapter);
   const { missingPlanChapters, missingCurveChapters } = volumePlanningGaps(existingPlan?.content, existingCurve?.points ?? [], fromChapter, toChapter);
   const existingCurveChapters = new Set(existingCurve?.points.map((point) => point.chapter) ?? []);
   if (!missingPlanChapters.length && !missingCurveChapters.length) return { volumePath, curvePath, created: false };
@@ -155,17 +210,18 @@ async function ensureVolumePlan(execution: ExecutionEnvelope, fromChapter: numbe
     adaptationsForRange(novelId, fromChapter, toChapter),
   ]);
   const adaptations = adaptationItems.map((item) => item.adaptation);
-  const basis = { ...characters.basis, ...Object.fromEntries([
+  const basis = { ...characters.basis, [story.file.path]: story.file.sha256, ...Object.fromEntries([
     blueprint, bookCurve, ledger, ...(existingPlan ? [existingPlan] : []), ...(existingCurveFile ? [existingCurveFile] : []), ...adaptationItems.map((item) => item.file),
   ].map((file) => [file.path, file.sha256])) };
   const context = requestContext(execution, "writer", "planning");
+  context.set("planningKind", "chapter-cards");
   const selected = await settings("writer", 5_000);
-  const prompt = `${skill}\n\n作品蓝图：\n${blueprint.content}\n\n全书张力曲线：\n${bookCurve.content}${characters.text ? `\n\n角色档案（长期设计）：\n${characters.text}` : ""}\n\n连续性账本（当前事实）：\n${ledger.content}${existingPlan ? `\n\n已有卷计划（原文必须保持成立）：\n${existingPlan.content}` : ""}${existingCurve ? `\n\n已有本卷张力曲线（已有节点必须保持不变）：\n${existingCurveFile!.content}` : ""}${adaptations.length ? `\n\n${renderAdaptations(adaptations, "planning")}` : ""}\n\n补齐第 ${generationFrom}-${toChapter} 章。plan 输出这段范围内完整的 Markdown 章节卡，每章必须使用“## 第 N 章”标题并写明目标、阻力、转折、角色推进、回报和钩子；已有章卡只用于保持事实一致，系统只会追加缺失章卡。curve.points 必须严格按第 ${generationFrom} 到 ${toChapter} 章排列，source 固定 ai，locked 固定 false；系统会保留所有已有节点。张力只是创作方向，不要求正文机械达到分数。`;
+  const prompt = `${skill}\n\n执行命名合同 chapter-cards.v1。\n\n作品蓝图：\n${blueprint.content}\n\n全书阶段、当前卷与事件的有界规划投影（未来结果不是当前事实）：\n${stringify(storyPlanContext(story.plan, generationFrom, toChapter), { lineWidth: 0 })}\n\n全书张力曲线：\n${bookCurve.content}${characters.text ? `\n\n角色档案（长期设计）：\n${characters.text}` : ""}\n\n连续性账本（当前事实）：\n${ledger.content}${existingPlan ? `\n\n已有卷计划（原文必须保持成立）：\n${existingPlan.content}` : ""}${existingCurve ? `\n\n已有本卷张力曲线（已有节点必须保持不变）：\n${existingCurveFile!.content}` : ""}${adaptations.length ? `\n\n${renderAdaptations(adaptations, "planning")}` : ""}\n\n补齐第 ${generationFrom}-${toChapter} 章。chapters 严格逐章输出结构化章节卡：chapter、stageId、eventIds、goal、resistance、turn、characterShift、payoff、hook。stageId必须属于本章阶段，eventIds只能引用覆盖本章且已提供的事件；不能提前兑现未来事件。已有章卡只用于保持事实一致，系统只追加缺失章卡。curve.points 必须严格按第 ${generationFrom} 到 ${toChapter} 章排列，source 固定 ai，locked 固定 false；系统会保留所有已有节点。张力只是创作方向，不要求正文机械达到分数。`;
   const generated = await generateValidatedStructure({ schema: generatedVolumePlanSchema, label: "卷计划与张力曲线", prompt, agent: novelAgent, context, selected, parentAbortSignal });
-  if (!chapterPlanCoversRange(generated.plan, generationFrom, toChapter)) throw new Error(`模型返回的卷计划没有完整覆盖第 ${generationFrom}-${toChapter} 章`);
-  const generatedCurve = volumeTensionCurveSchema.parse({ schemaVersion: 1, kind: "volume", volume: state.currentVolume, title: generated.curve.title, chapterRange: { from: generationFrom, to: toChapter }, basis: { blueprintSha256: blueprint.sha256, bookCurveSha256: bookCurve.sha256, volumePlanSha256: existingPlan?.sha256 ?? "0".repeat(64), adaptationsSha256: execution.adaptationsSha256, generatedAt: new Date().toISOString() }, calibration: { status: "aligned", reasons: [] }, points: generated.curve.points });
+  validateChapterCards(renderChapterCards(generated.chapters, story.file.sha256), story.plan, story.file.sha256, generationFrom, toChapter);
+  const generatedCurve = volumeTensionCurveSchema.parse({ schemaVersion: 1, kind: "volume", volume: state.currentVolume, title: generated.curve.title, chapterRange: { from: generationFrom, to: toChapter }, basis: { blueprintSha256: blueprint.sha256, bookCurveSha256: bookCurve.sha256, storyPlanSha256: story.file.sha256, volumePlanSha256: existingPlan?.sha256 ?? "0".repeat(64), adaptationsSha256: execution.adaptationsSha256, generatedAt: new Date().toISOString() }, calibration: { status: "aligned", reasons: [] }, points: generated.curve.points });
   const planChanged = missingPlanChapters.length > 0;
-  const newPlanCards = missingPlanChapters.map((chapter) => extractChapterPlan(generated.plan, chapter)).join("\n\n");
+  const newPlanCards = renderChapterCards(generated.chapters.filter((card) => missingPlanChapters.includes(card.chapter)), story.file.sha256);
   const plan = existingPlan
     ? planChanged ? `${existingPlan.content}\n\n${newPlanCards}\n` : existingPlan.content
     : `${newPlanCards}\n`;
@@ -175,7 +231,7 @@ async function ensureVolumePlan(execution: ExecutionEnvelope, fromChapter: numbe
     volume: state.currentVolume,
     title: existingCurve?.title ?? generatedCurve.title,
     chapterRange: { from: Math.min(existingCurve?.chapterRange.from ?? generationFrom, generationFrom), to: Math.max(existingCurve?.chapterRange.to ?? toChapter, toChapter) },
-    basis: { ...(existingCurve?.basis ?? generatedCurve.basis), blueprintSha256: blueprint.sha256, bookCurveSha256: bookCurve.sha256, adaptationsSha256: execution.adaptationsSha256, generatedAt: new Date().toISOString() },
+    basis: { ...(existingCurve?.basis ?? generatedCurve.basis), blueprintSha256: blueprint.sha256, bookCurveSha256: bookCurve.sha256, storyPlanSha256: story.file.sha256, adaptationsSha256: execution.adaptationsSha256, generatedAt: new Date().toISOString() },
     calibration: existingCurve?.calibration ?? generatedCurve.calibration,
     points: [...(existingCurve?.points ?? []), ...generatedCurve.points.filter((point) => !existingCurveChapters.has(point.chapter))].sort((left, right) => left.chapter - right.chapter),
   });
@@ -252,7 +308,7 @@ async function reviewProject(input: z.infer<typeof productionWorkflowInputSchema
   const existing = new Set(files.map((file) => file.path));
   const invalid = paths.find((path) => !existing.has(path));
   if (invalid) throw new Error(`审查文件不存在：${invalid}`);
-  const authorityPaths = ["book/blueprint.md", "book/ledger.yaml", ...files.filter((file) => file.path.startsWith("volumes/")).map((file) => file.path)].filter((path) => existing.has(path));
+  const authorityPaths = ["book/blueprint.md", "book/ledger.yaml", STORY_PLAN_PATH, ...files.filter((file) => file.path.startsWith("volumes/")).map((file) => file.path)].filter((path) => existing.has(path));
   const [sourceFiles, skill] = await Promise.all([
     Promise.all([...new Set([...authorityPaths, ...paths])].map((path) => repository.readProjectFile(input.novelId, path, 0, 80_000))),
     readPinnedSkill("project-review", execution.skillVersions),
@@ -326,7 +382,7 @@ export function extractChapterPlan(plan: string, chapter: number) {
 
 export function chapterJobBrief(brief: string | undefined) {
   const value = brief?.trim();
-  return value ? `## 作者本次任务要求（本次生产的显式约束）\n${value}\n\n若它与预存章节卡的可变细节冲突，以本段为准；不得因此违反连续性账本、世界硬规则或作者保护。` : "";
+  return value ? `## 作者本次任务要求（本次生产的显式约束）\n${value}\n\n若它与预存章节卡的可变细节冲突，以本段为准；不得因此违反连续性账本、世界硬规则或作者保护，也不得改变全书阶段、关键事件和分卷的章节范围。涉及全书主线变化时先提交作者审批，局部要求不构成改写全书规划的授权。` : "";
 }
 
 function normalizedProse(value: string) { return value.toLocaleLowerCase("zh-CN").replace(/[^\p{L}\p{N}]+/gu, ""); }
@@ -345,8 +401,9 @@ async function chapterContext(novelId: string, chapter: number, volumePath: stri
   const state = await repository.get(novelId);
   const previousPath = chapter > 1 ? `chapters/chapter-${String(chapter - 1).padStart(3, "0")}.md` : undefined;
   const curvePath = volumeTensionPath(state.currentVolume);
-  const [blueprint, characters, ledger, volume, curveFile, previous, adaptationItems] = await Promise.all([
+  const [blueprint, storyFile, characters, ledger, volume, curveFile, previous, adaptationItems] = await Promise.all([
     repository.readProjectFile(novelId, "book/blueprint.md", 0, 50_000),
+    repository.readProjectFile(novelId, STORY_PLAN_PATH, 0, 500_000),
     readCharacterAssets(novelId, Object.keys(state.files)),
     repository.readProjectFile(novelId, "book/ledger.yaml", 0, 50_000),
     repository.readProjectFile(novelId, volumePath, 0, 50_000),
@@ -356,8 +413,12 @@ async function chapterContext(novelId: string, chapter: number, volumePath: stri
   ]);
   const adaptations = adaptationItems.map((item) => item.adaptation);
   const basis = { ...characters.basis, ...Object.fromEntries([
-    blueprint, ledger, volume, curveFile, ...(previous ? [previous] : []), ...adaptationItems.map((item) => item.file),
+    blueprint, storyFile, ledger, volume, curveFile, ...(previous ? [previous] : []), ...adaptationItems.map((item) => item.file),
   ].map((file) => [file.path, file.sha256])) };
+  const story = storyPlanSchema.parse(parse(storyFile.content));
+  if (story.basis.blueprintSha256 !== blueprint.sha256) throw new Error("全书主线的蓝图依据已经变化，请先通过作者审批更新规划。");
+  const card = validateChapterCards(volume.content, story, storyFile.sha256, chapter, chapter)[0]!;
+  const { upcoming, ending, ...storyPosition } = storyPlanContext(story, chapter, chapter, card.eventIds);
   const currentPlan = extractChapterPlan(volume.content, chapter);
   const curve = curveFile ? volumeTensionCurveSchema.parse(parse(curveFile.content)) : undefined;
   const pointIndex = curve?.points.findIndex((point) => point.chapter === chapter) ?? -1;
@@ -366,6 +427,8 @@ async function chapterContext(novelId: string, chapter: number, volumePath: stri
     `## 本次唯一任务\n创作第 ${chapter} 章，只执行下方“当前章节卡”。其他章节卡不属于本次任务。`,
     chapterJobBrief(brief),
     `## 当前章节卡（唯一执行目标）\n${currentPlan}`,
+    `## 全书主线中的当前位置（规划，不是已发生事实）\n${stringify(storyPosition, { lineWidth: 0 })}`,
+    `## 尚未到达的未来节点（禁止提前兑现或写入账本）\n${stringify({ upcoming, ending }, { lineWidth: 0 })}\n这里只列近期节点与终局方向；只推进当前章节卡关联的事件，未来事件的转折与结果只能在其章节范围内发生。终局方向不是额外任务，只有当前卡关联且已到章节范围的终局事件才能在本章兑现；其余节点只能铺垫，不能提前揭露、完成或把人物弧终点当作当前状态。`,
     tensionWindow ? `## 当前张力目标（方向约束，不在正文输出分数）\n${stringify(tensionWindow, { lineWidth: 0 })}` : "",
     `## 作品蓝图（全局约束）\n${blueprint.content}`,
     characters.text ? `## 角色档案（长期设计，不代表已经发生）\n${characters.text}` : "",
@@ -435,6 +498,7 @@ const runStep = createStep({
     const execution = inputData.execution;
     if (!execution || state.productionAuthorization?.jobId !== inputData.jobId) throw new Error("此任务缺少生产授权，请取消旧任务并重新启动");
     if (inputData.goal !== "export" && !execution.skillBindings) throw new Error("此任务缺少创作方法快照，请取消旧任务并重新启动");
+    if (inputData.goal === "write_chapters" && inputData.storyPlanningVersion !== 1) throw new Error("此任务缺少全书主线规划合同，请取消旧任务并重新启动。");
     await assertAdaptationVersions(execution);
     if (execution.runId !== inputData.jobId || execution.novelId !== inputData.novelId || execution.novelStateHash !== inputData.baseStateHash) throw new Error("执行信封与任务输入不一致");
     if (state.activeJobId !== inputData.jobId) throw new Error("活动任务标识已经变化");
@@ -459,13 +523,23 @@ const runStep = createStep({
     if (!state.files["book/blueprint.md"] || !state.files["book/ledger.yaml"]) throw new Error("请先确认作品蓝图");
     if (!state.files["book/tension-curve.yaml"]) throw new Error("请先确认作品蓝图与全书张力曲线");
     const from = inputData.scope.fromChapter ?? state.nextChapter;
-    const to = inputData.scope.toChapter ?? (inputData.interactionMode === "autonomous_opening" ? 3 : from + 2);
-    if (from !== state.nextChapter || to < from || to > from + 4) throw new Error(`章节范围必须从第 ${state.nextChapter} 章开始，单次最多 5 章`);
-    if (inputData.interactionMode === "autonomous_opening" && (from > 3 || to !== 3)) throw new Error("全自动开书任务必须从当前未完成章节继续，并以第 3 章结束");
-    const { volumePath } = await ensureVolumePlan(execution, from, to, abortSignal);
-    if (inputData.interactionMode === "standard" && !resumeData) return suspend({ jobId: inputData.jobId, checkpoint: "curve_confirmation", chapter: from, summary: `第 ${from}-${to} 章卷计划与目标张力曲线已经生成，请确认后继续。`, issues: [] });
+    const requestedTo = inputData.scope.toChapter ?? (inputData.interactionMode === "autonomous_opening" ? 3 : from + 2);
+    if (from !== state.nextChapter || requestedTo < from || requestedTo > from + 4) throw new Error(`章节范围必须从第 ${state.nextChapter} 章开始，单次最多 5 章`);
+    if (inputData.interactionMode === "autonomous_opening" && (from > 3 || requestedTo !== 3)) throw new Error("全自动开书任务必须从当前未完成章节继续，并以第 3 章结束");
+    const story = await ensureStoryPlan(execution, inputData.brief, abortSignal);
+    const authorized = (await repository.get(inputData.novelId)).productionAuthorization;
+    if (!authorized || authorized.jobId !== inputData.jobId || authorized.revoked) throw new Error("生产授权已经变化，请重新启动任务。");
+    const firstVolume = volumeForChapter(story.plan, from);
+    if (!firstVolume) throw new Error("全书主线没有覆盖当前章节，请通过作者审批修正规划。");
+    const to = Math.min(authorized.scope.toChapter ?? requestedTo, story.plan.totalChapters, inputData.interactionMode === "standard" ? firstVolume.toChapter : 3);
+    let { volumePath } = await ensureVolumePlan(execution, story, from, Math.min(to, firstVolume.toChapter), abortSignal);
+    if (inputData.interactionMode === "standard" && !resumeData) return suspend({ jobId: inputData.jobId, checkpoint: "curve_confirmation", chapter: from, summary: `全书主线、当前卷目标、第 ${from}-${to} 章章节卡与目标张力曲线已经生成，请审阅并确认后继续。`, issues: [] });
     let cursor = (await repository.get(inputData.novelId)).nextChapter;
     for (; cursor <= to; cursor += 1) {
+      const currentVolume = volumeForChapter(story.plan, cursor);
+      if (!currentVolume) throw new Error("当前章节缺少全书分卷目标。");
+      const nextVolumePath = `volumes/volume-${String(currentVolume.volume).padStart(3, "0")}.md`;
+      if (nextVolumePath !== volumePath) ({ volumePath } = await ensureVolumePlan(execution, story, cursor, Math.min(to, currentVolume.toChapter), abortSignal));
       const context = await chapterContext(inputData.novelId, cursor, volumePath, inputData.brief);
       let text = await writeChapter(execution, cursor, context.source, resumeData?.feedback ?? "", abortSignal);
       let review = enforceOverlapGuard(await critiqueChapter(execution, cursor, context.source, text, abortSignal), cursor, context.previousChapter, text);

@@ -1,4 +1,5 @@
 export * from "./project";
+export * from "./story-plan";
 export * from "./execution";
 export * from "./market-radar";
 export * from "./preferences";

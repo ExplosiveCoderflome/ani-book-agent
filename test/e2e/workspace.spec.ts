@@ -709,3 +709,89 @@ test("tension curve supports local drag, keyboard adjustment and one explicit sa
   await page.getByRole("button", { name: "保存曲线" }).click();
   await expect.poll(() => saves).toBe(1);
 });
+
+function storyPlanFixture() {
+  return {
+    schemaVersion: 1, title: "雾港的真相", totalChapters: 12, basis: { blueprintSha256: "b".repeat(64) },
+    stages: [
+      { id: "arrival", title: "追索真相", fromChapter: 1, toChapter: 6, goal: "找到失踪同伴", stakes: "证据会被销毁", endingChange: "发现同伴主动留下的线索" },
+      { id: "reckoning", title: "公开证据", fromChapter: 7, toChapter: 12, goal: "揭开雾港交易", stakes: "同伴会被灭口", endingChange: "完成救援并公布证据" },
+    ],
+    events: [
+      { id: "clue", stageId: "arrival", title: "追查旧港线索", fromChapter: 1, toChapter: 3, cause: "同伴失踪", turn: "信件指向旧码头", outcome: "找到交易账册", dependsOn: [] },
+      { id: "ledger", stageId: "arrival", title: "追回完整账册", fromChapter: 4, toChapter: 6, cause: "账册缺页", turn: "保管者提出交换", outcome: "找到同伴留下的指引", dependsOn: ["clue"] },
+      { id: "rescue", stageId: "reckoning", title: "潜入仓库救人", fromChapter: 7, toChapter: 9, cause: "指引暴露同伴位置", turn: "救援路线被封锁", outcome: "带同伴转移证据", dependsOn: ["ledger"] },
+      { id: "publish", stageId: "reckoning", title: "公开雾港交易", fromChapter: 10, toChapter: 12, cause: "敌人追索证据", turn: "港口工人提供帮助", outcome: "证据公开且同伴获救", dependsOn: ["rescue"] },
+    ],
+    volumes: [
+      { volume: 1, stageId: "arrival", title: "旧港来信", fromChapter: 1, toChapter: 3, goal: "找到交易账册", conflict: "调查者被跟踪", payoff: "取得第一份证据", endingHook: "关键一页被撕走", eventIds: ["clue"] },
+      { volume: 2, stageId: "arrival", title: "账册的代价", fromChapter: 4, toChapter: 6, goal: "追回账册缺页", conflict: "保管者索要交换条件", payoff: "获得同伴的明确线索", endingHook: "同伴被藏在仓库", eventIds: ["ledger"] },
+      { volume: 3, stageId: "reckoning", title: "仓库救援", fromChapter: 7, toChapter: 9, goal: "救出同伴", conflict: "仓库被严密看守", payoff: "与同伴重聚", endingHook: "证据尚未安全公开", eventIds: ["rescue"] },
+      { volume: 4, stageId: "reckoning", title: "雾港天明", fromChapter: 10, toChapter: 12, goal: "公布证据", conflict: "敌人封锁港口", payoff: "雾港交易被揭露", endingHook: "兑现救援与真相的承诺", eventIds: ["publish"] },
+    ],
+  };
+}
+
+test("story plan review preserves planning confirmation through editing, saving and reload", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1500, height: 1000 });
+  let content = stringify(storyPlanFixture(), { lineWidth: 0 }); let saves = 0;
+  const actions: unknown[] = [];
+  const job = { id: "planning-review", novelId, goal: "write_chapters", scope: { fromChapter: 4, toChapter: 6 }, cursor: 4, status: "awaiting_author", checkpoint: "curve_confirmation", baseStateHash: sha, createdAt: now, updatedAt: now };
+  let activeJob: typeof job | undefined = job;
+  const planFile = () => ({ path: "book/story-plan.yaml", sha256: saves ? "c".repeat(64) : sha, version: saves + 1, source: saves ? "author" : "agent", protected: saves > 0, updatedAt: now, size: content.length, content });
+  const snapshot = () => { const file = planFile(); return { novel: { schemaVersion: 2, novelId, title: "主线审阅", phase: "writing", currentVolume: 2, nextChapter: 4, approvalMode: "milestone", activeJobId: activeJob?.id, files: { [file.path]: file }, appliedProposalIds: [], updatedAt: now }, files: [file], pendingProposalIds: [], characterStates: [], activeJob, availability: { allowedOperations: [], blockers: [] } }; };
+  await routeJson(page, (url, method, body) => {
+    if (url.pathname.endsWith("/bootstrap")) return { body: bootstrap };
+    if (url.pathname.endsWith("/snapshot")) return { body: snapshot() };
+    if (url.pathname.endsWith("/chat")) return { body: { messages: [] } };
+    if (url.pathname.endsWith("/files/content")) return { body: planFile() };
+    if (url.pathname.endsWith("/files") && method === "PUT") { expect(body.path).toBe(planFile().path); expect(body.expectedSha256).toBe(planFile().sha256); content = body.content; saves += 1; return { body: planFile() }; }
+    if (url.pathname.endsWith(`/jobs/${job.id}/actions`) && method === "POST") { actions.push(body); activeJob = undefined; return { body: { ...job, status: "running" } }; }
+    return { status: 404, body: { error: { message: "未模拟接口" } } };
+  });
+  await page.goto(`/novels/${novelId}`);
+  await page.getByRole("button", { name: /^全书主线规划/ }).click();
+  const preview = page.getByRole("article", { name: "全书主线规划" });
+  await expect(preview.getByRole("heading", { name: "雾港的真相" })).toBeVisible();
+  await expect(preview.getByRole("heading", { name: "追查旧港线索" })).toBeVisible();
+  await expect(preview.getByRole("region", { name: "第 2 卷目标" })).toContainText("当前卷");
+  await expect(preview.getByRole("region", { name: "第 2 卷目标" })).toContainText("获得同伴的明确线索");
+  await expect(page.getByRole("button", { name: "规划与曲线已确认，继续" })).toBeEnabled();
+  await page.getByRole("button", { name: "编辑源码", exact: true }).click();
+  await page.getByRole("textbox", { name: "全书主线规划", exact: true }).fill(content.replace("追回账册缺页", "追回完整账册并查清代价"));
+  await expect(page.getByRole("button", { name: "先保存规划" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "查看规划", exact: true })).toBeDisabled();
+  expect(actions).toEqual([]);
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect.poll(() => saves).toBe(1);
+  await expect(preview).toContainText("追回完整账册并查清代价");
+  await expect(page.getByRole("button", { name: "规划与曲线已确认，继续" })).toBeEnabled();
+  await page.reload();
+  await expect(preview).toContainText("追回完整账册并查清代价");
+  await expect(page.getByText("请确认主线、章节规划与曲线", { exact: true })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("story-plan-desktop.png") });
+  await page.setViewportSize({ width: 390, height: 1000 });
+  await expect(preview).toBeVisible();
+  expect(await preview.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("story-plan-mobile.png"), fullPage: true });
+  await page.getByRole("button", { name: "规划与曲线已确认，继续" }).click();
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toEqual({ action: "continue" });
+});
+
+test("completed novels keep story plan review and export without offering another writing batch", async ({ page }) => {
+  const content = stringify(storyPlanFixture(), { lineWidth: 0 });
+  const file = { path: "book/story-plan.yaml", sha256: sha, version: 1, source: "agent", protected: false, updatedAt: now, size: content.length, content };
+  await routeJson(page, (url) => {
+    if (url.pathname.endsWith("/bootstrap")) return { body: bootstrap };
+    if (url.pathname.endsWith("/snapshot")) return { body: { novel: { schemaVersion: 2, novelId, title: "已经完本的雾港", phase: "completed", currentVolume: 4, nextChapter: 13, approvalMode: "milestone", files: { [file.path]: file }, appliedProposalIds: [], updatedAt: now }, files: [file], pendingProposalIds: [], characterStates: [], availability: { allowedOperations: ["export"], blockers: [] } } };
+    if (url.pathname.endsWith("/chat")) return { body: { messages: [] } };
+    if (url.pathname.endsWith("/files/content")) return { body: file };
+    return { status: 404, body: { error: { message: "未模拟接口" } } };
+  });
+  await page.goto(`/novels/${novelId}`);
+  await expect(page.getByText("已经完本", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "续写下一批" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "导出", exact: true })).toBeEnabled();
+  await expect(page.getByRole("article", { name: "全书主线规划" }).getByRole("region", { name: "第 4 卷目标" })).toContainText("当前卷");
+});

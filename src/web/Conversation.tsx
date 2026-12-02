@@ -57,7 +57,7 @@ export function Conversation({ novelId, initialMessages, initialDraft = "", comm
   const jobActivity: AgentActivity | undefined = job && ["queued", "running", "awaiting_author", "failed"].includes(job.status) ? job.status === "failed"
     ? { title: "章节生产未完成", detail: job.error?.message ?? "任务已经停止，可以修正问题后重新开始。" }
     : job.status === "awaiting_author"
-    ? job.checkpoint === "curve_confirmation" ? { title: "等待确认本卷张力曲线", detail: "卷计划与逐章目标已经生成。你可以在左侧拖动曲线并保存，确认后才开始写正文。" } : { title: "章节生产已暂停", detail: `第 ${job.cursor ?? job.scope.fromChapter ?? "当前"} 章需要你的判断。处理下方提示后会从当前进度继续。` }
+    ? job.checkpoint === "curve_confirmation" ? { title: "等待确认主线、章节规划与曲线", detail: "全书阶段、关键事件、当前卷目标和章节卡已经生成。请在左侧核对并保存修改，确认后才开始写正文。" } : { title: "章节生产已暂停", detail: `第 ${job.cursor ?? job.scope.fromChapter ?? "当前"} 章需要你的判断。处理下方提示后会从当前进度继续。` }
     : { title: job.goal === "write_chapters" ? "正在连续生成章节" : job.goal === "review_project" ? "正在审查作品" : job.goal === "export" ? "正在导出作品" : "正在处理文件修订", detail: modelRetryProgress ?? (job.goal === "write_chapters" ? `${chapterProgress ?? `目标：第 ${job.scope.fromChapter ?? "?"}–${job.scope.toChapter ?? "?"} 章。`} 规划、写作和审查会依次完成，你可以留在当前页面。` : job.goal === "review_project" ? job.brief ?? "Critic 正在按你的目标读取证据并生成审查报告。" : "任务仍在后台运行，完成后文件列表会自动更新。") }
     : undefined;
   const currentActivity = externalActivity ?? jobActivity ?? (isRunning ? activity : undefined);

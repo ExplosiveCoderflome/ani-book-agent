@@ -11,6 +11,7 @@ import { NovelSkillBindings, SkillEditor, SkillLibrary } from "./Skills";
 import { ReferenceLibrary, ReferenceWorkspace } from "./References";
 import { TensionCurveComparison, TensionCurveEditor } from "./TensionCurveEditor";
 import { MarketRadar } from "./MarketRadar";
+import { StoryPlanView } from "./StoryPlanView";
 import { clearMarketQuickStart, markMarketQuickStartAttempted, persistMarketQuickStart, readMarketQuickStart, wasMarketQuickStartAttempted, type MarketQuickStartSeed } from "./market-quick-start";
 
 const MarkdownEditor = lazy(() => import("./MarkdownEditor").then((module) => ({ default: module.MarkdownEditor })));
@@ -77,7 +78,9 @@ function NovelWorkspace({ openSettings, theme, toggleTheme }: { openSettings: ()
   const groups = fileGroups(files, discovery);
   const characterById = new Map((snapshot.data.characterStates ?? []).map((character) => [character.id, character]));
   const markdownFile = selected.toLowerCase().endsWith(".md");
+  const storyPlanFile = selected === "book/story-plan.yaml";
   const curveFile = selected === "book/tension-curve.yaml" || /^volumes\/volume-\d{3}-tension\.yaml$/.test(selected);
+  const planningFile = storyPlanFile || curveFile || selected === "book/blueprint.md" || /^volumes\/volume-\d{3}\.md$/.test(selected);
   const chooseFile = (path: string) => { if (dirty && !window.confirm("当前文档还有未保存的修改，确定要离开吗？")) return; setDirty(false); setMarkdownEditing(false); setSelected(path); setShowProposal(false); };
   const beginAgentResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -88,7 +91,7 @@ function NovelWorkspace({ openSettings, theme, toggleTheme }: { openSettings: ()
     document.body.classList.add("resizing-panel"); window.addEventListener("pointermove", move); window.addEventListener("pointerup", stop); window.addEventListener("pointercancel", stop);
   };
   const externalActivity = approve.isPending
-    ? { title: "正在确认蓝图并规划第一卷", detail: "原子写入蓝图、角色与全书曲线 → 生成卷计划和逐章曲线 → 等待你确认后再写正文。" }
+    ? { title: "正在确认蓝图并规划主线", detail: "保存蓝图与角色 → 拆解全书阶段、关键事件和分卷目标 → 生成章节卡与曲线 → 等待你确认。" }
     : start.isPending ? { title: "正在启动章节生产", detail: "任务创建成功后，规划、写作和独立审查进度会继续显示在这里。" } : undefined;
   const applyReference = searchParams.get("applyReference"); const analysisId = searchParams.get("analysis"); const referenceGoal = searchParams.get("goal"); const referenceSection = searchParams.get("section"); const insightIds = searchParams.get("insights")?.split(",").filter(Boolean) ?? [];
   const referenceDraft = applyReference && analysisId && referenceSection ? `请读取拆书小节（referenceId: ${applyReference}，analysisId: ${analysisId}，kind: section，id: ${referenceSection}），只研究已选洞察：${insightIds.join("、") || "该小节全部可靠洞察"}。结合当前作品已有蓝图、角色和卷计划，围绕这个明确目标提出适配方案：${referenceGoal || "提炼最值得迁移的抽象机制"}。先说明建议、适用边界和与参考书的差异；我确认后才提交作品文件修改提案。不得复制参考书专有名字、设定、情节组合或表达，也不得把参考书事实写入连续性账本。` : "";
@@ -97,24 +100,24 @@ function NovelWorkspace({ openSettings, theme, toggleTheme }: { openSettings: ()
     <header className="topbar">
       <Link className="topbar-home" to="/projects" onClick={(event) => { if (dirty && !window.confirm("当前文档还有未保存的修改，确定要离开吗？")) event.preventDefault(); }}><span><Feather /></span><ChevronLeft />全部作品</Link>
       <div className="project-heading"><div><span className={`phase-dot ${snapshot.data.novel.phase}`} />{autonomousOpening ? "全自动开书" : discovery ? "正在构思" : snapshot.data.novel.phase === "completed" ? "已经完本" : `第 ${snapshot.data.novel.currentVolume} 卷 · 下一章 ${snapshot.data.novel.nextChapter}`}</div><strong>{snapshot.data.novel.title}</strong></div>
-      <div className="topbar-actions">{!discovery && <><button disabled={jobBusy || start.isPending} onClick={() => start.mutate("write_chapters")}><Play />续写第 {snapshot.data.novel.nextChapter}–{snapshot.data.novel.nextChapter + 2} 章</button><button className="quiet-action" disabled={jobBusy || start.isPending} onClick={() => start.mutate("export")}><Download />导出</button></>}<ThemeButton theme={theme} onClick={toggleTheme} /><button className="icon-button" aria-label="模型设置" onClick={openSettings}><Settings /></button></div>
+      <div className="topbar-actions">{!discovery && <>{snapshot.data.novel.phase !== "completed" && <button disabled={jobBusy || start.isPending} onClick={() => start.mutate("write_chapters")}><Play />续写下一批</button>}<button className="quiet-action" disabled={jobBusy || start.isPending} onClick={() => start.mutate("export")}><Download />导出</button></>}<ThemeButton theme={theme} onClick={toggleTheme} /><button className="icon-button" aria-label="模型设置" onClick={openSettings}><Settings /></button></div>
     </header>
     <main className="writing-main" style={{ "--agent-panel-width": `${agentWidth}px` } as CSSProperties}>
       <aside className="file-nav">
         <header><div><small>{discovery ? "从想法到开书" : "当前作品"}</small><h2>{discovery ? "创作进度" : "作品目录"}</h2></div></header>
         <nav>
-          {discovery && <CreationProgress files={files} />}
+          {discovery && <CreationProgress files={files} currentVolume={snapshot.data.novel.currentVolume} />}
           {groups.map((group) => <section className="file-group" key={group.label}><header><span>{group.label}</span><small>{group.files.length}</small></header>{group.files.map((item) => { const characterId = item.path.match(/^book\/characters\/(.+)\.md$/)?.[1]; const character = characterId ? characterById.get(characterId) : undefined; return <button className={selected === item.path ? "active" : ""} key={item.path} onClick={() => chooseFile(item.path)}><FileText /><span><strong>{character?.name ?? fileLabel(item.path)}</strong><small>{character ? `${character.role} · ${character.state}` : fileMeta(item)}</small></span></button>; })}</section>)}
           <details className="project-settings"><summary><span>项目设置</span><small>创作方法自动选择</small></summary><NovelSkillBindings novelId={id} /></details>
         </nav>
       </aside>
       <section className="document-pane">
-        {!autonomousOpening && proposal && showProposal ? <ProposalReview proposal={proposal} pending={approve.isPending || reject.isPending} onApprove={() => approve.mutate()} onReject={() => reject.mutate()} /> : <div className="document-view">{!autonomousOpening && proposal && <button className="pending-proposal-return" onClick={() => setShowProposal(true)}><CircleAlert />待审批提案 · {proposal.summary}<span>查看</span></button>}<section className={`editor ${curveFile ? "curve-document" : ""}`}><header><div><small>{selected || "尚未选择文件"}</small><strong>{fileLabel(selected)}</strong></div><div>{dirty && <span className="dirty-state">未保存</span>}{markdownFile && !markdownEditing ? <button disabled={!file.data} onClick={() => setMarkdownEditing(true)}><Pencil />编辑</button> : !curveFile && <button disabled={!dirty || save.isPending || !file.data} onClick={() => save.mutate()}>{save.isPending ? <LoaderCircle className="spin" /> : <Save />}保存</button>}</div></header>{file.isLoading ? <Loading label="正在读取文档…" /> : file.data ? curveFile ? <TensionCurveEditor key={`${selected}:${file.data.sha256}`} content={editing || file.data.content} actualContent={actualFile.data?.content} fileHashes={Object.fromEntries(files.map((item) => [item.path, item.sha256]))} authorEdited={file.data.source === "author"} dirty={dirty} saving={save.isPending} onChange={(value) => { setEditing(value); setDirty(value !== file.data.content); }} onSave={() => save.mutate()} onRequestAi={() => setAgentCommand({ id: Date.now(), text: `请读取 ${selected} 及其生成依据，结合${actualFile.data ? `${actualPath} 的实际走势、异常诊断和` : ""}当前蓝图与卷计划，优化所有未锁定节点。必须保留 locked: true 节点，不复制或重排它们；先说明调整理由，再通过 propose_patch 提交曲线替换提案。`, activity: { title: "正在优化未锁定节点", detail: "读取目标与实际走势 → 保留作者锁定点 → 生成幽灵曲线提案；批准前不会替换资产。" } })} /> : markdownFile ? <Suspense fallback={<Loading label="正在打开 Markdown…" />}><MarkdownEditor fileKey={`${selected}:${file.data.sha256}`} markdown={file.data.content} readOnly={!markdownEditing} onChange={(value, initialMarkdownNormalize) => { if (initialMarkdownNormalize) return; setEditing(value); setDirty(value !== file.data.content); }} /></Suspense> : <textarea className="source-text-editor" value={editing} onChange={(event) => { setEditing(event.target.value); setDirty(event.target.value !== file.data.content); }} spellCheck={false} aria-label={fileLabel(selected)} /> : <div className="document-empty"><FileText /><h2>这里会显示作品文件</h2><p>与右侧 Agent 讨论时，灵感、蓝图、卷计划和章节会持续出现在左侧。</p></div>}{save.error && <ErrorLine error={save.error} />}{selected.startsWith("exports/") && file.data && <button className="download-file" onClick={() => download(file.data!.content, selected)}><Download />下载 TXT</button>}</section></div>}
+        {!autonomousOpening && proposal && showProposal ? <ProposalReview proposal={proposal} pending={approve.isPending || reject.isPending} onApprove={() => approve.mutate()} onReject={() => reject.mutate()} /> : <div className="document-view">{!autonomousOpening && proposal && <button className="pending-proposal-return" onClick={() => setShowProposal(true)}><CircleAlert />待审批提案 · {proposal.summary}<span>查看</span></button>}<section className={`editor ${curveFile ? "curve-document" : ""}`}><header><div><small>{selected || "尚未选择文件"}</small><strong>{fileLabel(selected)}</strong></div><div>{storyPlanFile && markdownEditing && <button disabled={dirty} onClick={() => setMarkdownEditing(false)}>查看规划</button>}{dirty && <span className="dirty-state">未保存</span>}{(markdownFile || storyPlanFile) && !markdownEditing ? <button disabled={!file.data} onClick={() => setMarkdownEditing(true)}><Pencil />{storyPlanFile ? "编辑源码" : "编辑"}</button> : !curveFile && <button disabled={!dirty || save.isPending || !file.data} onClick={() => save.mutate()}>{save.isPending ? <LoaderCircle className="spin" /> : <Save />}保存</button>}</div></header>{file.isLoading ? <Loading label="正在读取文档…" /> : file.data ? curveFile ? <TensionCurveEditor key={`${selected}:${file.data.sha256}`} content={editing || file.data.content} actualContent={actualFile.data?.content} fileHashes={Object.fromEntries(files.map((item) => [item.path, item.sha256]))} authorEdited={file.data.source === "author"} dirty={dirty} saving={save.isPending} onChange={(value) => { setEditing(value); setDirty(value !== file.data.content); }} onSave={() => save.mutate()} onRequestAi={() => setAgentCommand({ id: Date.now(), text: `请读取 ${selected} 及其生成依据，结合${actualFile.data ? `${actualPath} 的实际走势、异常诊断和` : ""}当前蓝图与卷计划，优化所有未锁定节点。必须保留 locked: true 节点，不复制或重排它们；先说明调整理由，再通过 propose_patch 提交曲线替换提案。`, activity: { title: "正在优化未锁定节点", detail: "读取目标与实际走势 → 保留作者锁定点 → 生成幽灵曲线提案；批准前不会替换资产。" } })} /> : storyPlanFile && !markdownEditing ? <StoryPlanView key={`${selected}:${file.data.sha256}`} content={file.data.content} currentVolume={snapshot.data.novel.currentVolume} /> : markdownFile ? <Suspense fallback={<Loading label="正在打开 Markdown…" />}><MarkdownEditor fileKey={`${selected}:${file.data.sha256}`} markdown={file.data.content} readOnly={!markdownEditing} onChange={(value, initialMarkdownNormalize) => { if (initialMarkdownNormalize) return; setEditing(value); setDirty(value !== file.data.content); }} /></Suspense> : <textarea className="source-text-editor" value={editing} onChange={(event) => { setEditing(event.target.value); setDirty(event.target.value !== file.data.content); }} spellCheck={false} aria-label={fileLabel(selected)} /> : <div className="document-empty"><FileText /><h2>这里会显示作品文件</h2><p>与右侧 Agent 讨论时，灵感、蓝图、卷计划和章节会持续出现在左侧。</p></div>}{save.error && <ErrorLine error={save.error} />}{selected.startsWith("exports/") && file.data && <button className="download-file" onClick={() => download(file.data!.content, selected)}><Download />下载 TXT</button>}</section></div>}
       </section>
       <div className="panel-resizer" role="separator" aria-label="调整 Agent 面板宽度" aria-orientation="vertical" aria-valuemin={320} aria-valuemax={960} aria-valuenow={agentWidth} tabIndex={0} onPointerDown={beginAgentResize} onDoubleClick={() => setAgentWidth(defaultAgentPanelWidth)} onKeyDown={(event) => { if (event.key === "ArrowLeft") setAgentWidth((value) => clampAgentPanelWidth(value + 24)); if (event.key === "ArrowRight") setAgentWidth((value) => clampAgentPanelWidth(value - 24)); }} />
       <aside className="agent-panel">{conversation}</aside>
     </main>
-    <JobDock job={snapshot.data.activeJob} feedback={feedback} setFeedback={setFeedback} pending={action.isPending} curveDirty={curveFile && dirty} onAction={(value) => action.mutate(value)} />
+    <JobDock job={snapshot.data.activeJob} feedback={feedback} setFeedback={setFeedback} pending={action.isPending} planningDirty={planningFile && dirty} onAction={(value) => action.mutate(value)} />
     {approve.error || reject.error || start.error || action.error ? <div className="global-error"><ErrorLine error={approve.error ?? reject.error ?? start.error ?? action.error} /></div> : null}
   </div>;
 }
@@ -132,14 +135,15 @@ function fileGroups(files: NovelFileView[], discovery: boolean) {
 
 function fileMeta(file: NovelFileView) { return file.protected ? "作者保护" : file.source === "agent" ? `Agent · v${file.version}` : `${file.source} · v${file.version}`; }
 
-function CreationProgress({ files }: { files: NovelFileView[] }) {
+function CreationProgress({ files, currentVolume }: { files: NovelFileView[]; currentVolume: number }) {
   const paths = files.map((file) => file.path);
   const steps = [
     ["灵感与方向", paths.includes("workspace/ideas.md")],
     ["故事蓝图", paths.includes("book/blueprint.md")],
+    ["全书主线", paths.includes("book/story-plan.yaml")],
     ["全书张力", paths.includes("book/tension-curve.yaml")],
     ["主要角色", paths.some((path) => path.startsWith("book/characters/"))],
-    ["第一卷规划", paths.some((path) => path.startsWith("volumes/"))],
+    ["当前卷与章节卡", paths.includes(`volumes/volume-${String(currentVolume).padStart(3, "0")}.md`)],
   ] as const;
   const current = steps.findIndex(([, done]) => !done);
   return <ol className="creation-progress">{steps.map(([label, done], index) => <li className={done ? "done" : index === current ? "current" : ""} key={label}><i>{done ? <Check /> : index + 1}</i><span>{label}</span>{index === current && <small>下一步</small>}</li>)}</ol>;
@@ -170,7 +174,7 @@ function lineDiff(before: string, after: string) {
   ];
 }
 
-function JobDock({ job, feedback, setFeedback, pending, curveDirty, onAction }: { job: any; feedback: string; setFeedback: (value: string) => void; pending: boolean; curveDirty: boolean; onAction: (value: { action: "continue" | "revise" | "retry" | "cancel"; feedback?: string }) => void }) {
+function JobDock({ job, feedback, setFeedback, pending, planningDirty, onAction }: { job: any; feedback: string; setFeedback: (value: string) => void; pending: boolean; planningDirty: boolean; onAction: (value: { action: "continue" | "revise" | "retry" | "cancel"; feedback?: string }) => void }) {
   if (!job) return null;
   const curveConfirmation = job.status === "awaiting_author" && job.checkpoint === "curve_confirmation";
   const active = job.status === "running" || job.status === "queued"; const automatic = job.interactionMode === "autonomous_opening";
@@ -181,12 +185,12 @@ function JobDock({ job, feedback, setFeedback, pending, curveDirty, onAction }: 
     : undefined;
   const title = active
     ? job.goal === "review_project" ? "Critic 正在审查作品" : automatic ? "全自动开书正在生成前三章" : "Agent 正在连续写作"
-    : curveConfirmation ? "请确认本卷张力曲线" : job.status === "awaiting_author" ? `第 ${job.cursor} 章需要你的判断` : "生产任务未完成";
+    : curveConfirmation ? "请确认主线、章节规划与曲线" : job.status === "awaiting_author" ? `第 ${job.cursor} 章需要你的判断` : "生产任务未完成";
   const detail = active
     ? retryProgress ?? (job.goal === "review_project" ? job.brief ?? "读取证据 → 分批审查 → 保存报告" : `${progress ?? `目标：第 ${job.scope.fromChapter ?? 1}–${job.scope.toChapter ?? (automatic ? 3 : "?")} 章`} · 写作 → 独立验收 → 稳定提交`)
-    : curveConfirmation ? curveDirty ? "当前曲线有未保存修改，保存后才能继续。" : "可打开卷张力曲线拖动调整；保存后再继续章节生产。"
+    : curveConfirmation ? planningDirty ? "当前规划有未保存修改，保存后才能继续。" : "请核对全书主线、当前卷目标、章节卡和张力曲线，确认后开始写正文。"
       : `${job.error?.message ?? "任务已经停止，可从最近稳定进度重试。"}${stableProgress ? ` · ${stableProgress}` : ""}${job.attempt > 1 ? ` · 第 ${job.attempt} 次尝试` : ""}`;
-  return <footer className={`job-dock ${job.status}`}><div>{active ? <LoaderCircle className="spin" /> : job.status === "awaiting_author" ? <CircleAlert /> : <RotateCcw />}<span><strong>{title}</strong><small>{detail}</small></span></div>{job.status === "awaiting_author" && !curveConfirmation && <input value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="可选：告诉 Agent 如何调整" />}{job.status === "awaiting_author" && <button disabled={pending || (curveConfirmation && curveDirty)} onClick={() => onAction({ action: curveConfirmation ? "continue" : feedback ? "revise" : "continue", feedback: feedback || undefined })}>{curveConfirmation ? curveDirty ? "先保存曲线" : "曲线已确认，继续" : "继续处理"}</button>}{job.status === "failed" && <button disabled={pending} onClick={() => onAction({ action: "retry" })}><RotateCcw />一键重试</button>}<button className="danger" disabled={pending} onClick={() => onAction({ action: "cancel" })}>{job.status === "failed" ? "不再重试" : automatic ? "停止全自动" : "取消"}</button></footer>;
+  return <footer className={`job-dock ${job.status}`}><div>{active ? <LoaderCircle className="spin" /> : job.status === "awaiting_author" ? <CircleAlert /> : <RotateCcw />}<span><strong>{title}</strong><small>{detail}</small></span></div>{job.status === "awaiting_author" && !curveConfirmation && <input value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="可选：告诉 Agent 如何调整" />}{job.status === "awaiting_author" && <button disabled={pending || (curveConfirmation && planningDirty)} onClick={() => onAction({ action: curveConfirmation ? "continue" : feedback ? "revise" : "continue", feedback: feedback || undefined })}>{curveConfirmation ? planningDirty ? "先保存规划" : "规划与曲线已确认，继续" : "继续处理"}</button>}{job.status === "failed" && <button disabled={pending} onClick={() => onAction({ action: "retry" })}><RotateCcw />一键重试</button>}<button className="danger" disabled={pending} onClick={() => onAction({ action: "cancel" })}>{job.status === "failed" ? "不再重试" : automatic ? "停止全自动" : "取消"}</button></footer>;
 }
 
 function ModelSetup({ open, required, onClose }: { open: boolean; required: boolean; onClose: () => void }) {
@@ -260,7 +264,7 @@ function ModelSetup({ open, required, onClose }: { open: boolean; required: bool
 
 function Loading({ label }: { label: string }) { return <div className="loading"><LoaderCircle className="spin" />{label}</div>; }
 function ErrorLine({ error }: { error: unknown }) { return <div className="error-line"><CircleAlert />{error instanceof Error ? error.message : "操作没有完成，请重试。"}</div>; }
-function fileLabel(path: string) { const name = path.split("/").at(-1) ?? path; if (!path) return "未选择文档"; if (path === "workspace/ideas.md") return "灵感便笺"; if (path === "book/blueprint.md") return "作品蓝图"; if (path === "book/tension-curve.yaml") return "全书张力曲线"; if (path.startsWith("book/characters/")) return `角色 · ${name.replace(/\.md$/i, "")}`; if (path === "book/ledger.yaml") return "连续性账本"; if (path.startsWith("workspace/reviews/")) return "项目审查报告"; if (path.startsWith("workspace/references/")) return name; if (/^volumes\/volume-\d{3}-tension\.yaml$/.test(path)) return `第 ${Number(name.match(/\d+/)?.[0] ?? 0)} 卷张力曲线`; if (path.startsWith("volumes/")) return "当前卷计划"; if (path.startsWith("chapters/")) return `第 ${Number(name.match(/\d+/)?.[0] ?? 0)} 章`; if (path.startsWith("exports/")) return "TXT 导出"; return name; }
+function fileLabel(path: string) { const name = path.split("/").at(-1) ?? path; if (!path) return "未选择文档"; if (path === "workspace/ideas.md") return "灵感便笺"; if (path === "book/blueprint.md") return "作品蓝图"; if (path === "book/story-plan.yaml") return "全书主线规划"; if (path === "book/tension-curve.yaml") return "全书张力曲线"; if (path.startsWith("book/characters/")) return `角色 · ${name.replace(/\.md$/i, "")}`; if (path === "book/ledger.yaml") return "连续性账本"; if (path.startsWith("workspace/reviews/")) return "项目审查报告"; if (path.startsWith("workspace/references/")) return name; if (/^volumes\/volume-\d{3}-tension\.yaml$/.test(path)) return `第 ${Number(name.match(/\d+/)?.[0] ?? 0)} 卷张力曲线`; if (path.startsWith("volumes/")) return `第 ${Number(name.match(/\d+/)?.[0] ?? 0)} 卷章节卡`; if (path.startsWith("chapters/")) return `第 ${Number(name.match(/\d+/)?.[0] ?? 0)} 章`; if (path.startsWith("exports/")) return "TXT 导出"; return name; }
 function download(content: string, path: string) { const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" })); const anchor = document.createElement("a"); anchor.href = url; anchor.download = path.split("/").at(-1) ?? "novel.txt"; anchor.click(); URL.revokeObjectURL(url); }
 
 export function App() {

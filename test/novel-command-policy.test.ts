@@ -4,7 +4,7 @@ import test from "node:test";
 import { parse, stringify } from "yaml";
 import type { NovelState, PatchProposal } from "../src/domain/project";
 import { contentHash, decideNovelCommand, NovelPolicyError, proposalPath, type NovelCommand } from "../src/domain/novel-commands";
-import { acceptedReview, chapterBasis, openingChanges, planningChanges } from "./novel-test-fixture";
+import { acceptedReview, chapterBasis, openingChanges, planningChanges, storyPlanFixture } from "./novel-test-fixture";
 
 const now = "2026-10-15T00:00:00.000Z";
 function harness() {
@@ -23,9 +23,13 @@ function harness() {
   execute({ type: "create", novelId: randomUUID(), title: "领域边界", approvalMode: "milestone" });
   const proposal = (changes: PatchProposal["changes"]) => execute({ type: "prepare_proposal", proposal: { id: randomUUID(), novelId: state!.novelId, intent: "调整", summary: "待确认调整", changes, status: "pending", approval: "auto", createdAt: now } }).proposal!;
   const open = () => execute({ type: "approve_proposal", proposal: proposal(openingChanges()) });
-  const claim = (jobId = "job") => execute({ type: "claim_job", jobId, request: { goal: "write_chapters", scope: { fromChapter: state!.nextChapter, toChapter: 3 } }, interactionMode: "standard" });
+  const claim = (jobId = "job") => {
+    const claimed = execute({ type: "claim_job", jobId, request: { goal: "write_chapters", scope: { fromChapter: state!.nextChapter, toChapter: 3 } }, interactionMode: "standard" });
+    if (!state!.files["book/story-plan.yaml"]) execute({ type: "commit_story_plan", jobId, plan: storyPlanFixture(state!), basis: chapterBasis(state!) });
+    return claimed;
+  };
   const plan = (jobId = "job") => {
-    const changes = planningChanges(3);
+    const changes = planningChanges(3, state!);
     const curve = parse(changes[1]!.content);
     curve.basis.blueprintSha256 = state!.files["book/blueprint.md"]!.sha256;
     curve.basis.bookCurveSha256 = state!.files["book/tension-curve.yaml"]!.sha256;

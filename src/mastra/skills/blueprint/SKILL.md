@@ -1,9 +1,19 @@
 ---
 id: blueprint
-version: 6
-description: 将讨论收束为可执行蓝图，并在作者选定后同时建立全书张力曲线。
+version: 7
+description: 将讨论收束为可执行蓝图，并在生产任务中展开全书阶段、关键事件与分卷目标。
 ---
 # 作品蓝图
+
+## story-plan.v1：全书主线规划合同
+
+仅当生产 Workflow 明确调用此命名合同时，使用调用方的结构化 Schema 输出完整主线；普通开书讨论仍遵循下方自然语言候选规则。必需上下文是已确认蓝图、全书张力方向、角色长期设计、连续性账本、当前卷号与稳定章节进度；旧书还需已提交章节的分卷归属、当前卷已有作者章卡及上一稳定章。旧批次曲线的目标终点不等于整卷结尾，不能据此重分历史章节或忽略当前卷号。
+
+输出 `schemaVersion: 1`、`title`、`totalChapters`、`basis.blueprintSha256`，以及 `stages`、`events`、`volumes`。阶段写 `id/title/fromChapter/toChapter/goal/stakes/endingChange`；关键事件写 `id/stageId/title/fromChapter/toChapter/cause/turn/outcome/dependsOn`；分卷写 `volume/stageId/title/fromChapter/toChapter/goal/conflict/payoff/endingHook/eventIds`。阶段与卷的范围必须从第一章连续覆盖全书，事件使用稳定 ID，引用既有阶段与前置事件，因果方向不能成环或依赖尚未发生的后置事件。
+
+主线必须从开篇承诺走到终局兑现，安排数个有不可逆净变化的阶段和具体关键事件。每卷承担全书中的明确推进、冲突与阶段性回报，卷末结果驱动下一卷；不能把抽象情绪曲线冒充事件大纲，也不能将本次三章生产范围当作全书长度。体量和总章数服从作者已确认的要求；未明确时依据故事发动机、升级路线和终局合理规划。
+
+已完成正文的结果以账本为准，不能为了新规划重新发明过去；阶段、事件、卷目标都是未来设计，不能写入账本成为已发生事实。已有主线过期或作者保护内容需要变化时，停止自动替换，由作者通过补丁审阅后更新。
 
 ## 全自动开书例外
 

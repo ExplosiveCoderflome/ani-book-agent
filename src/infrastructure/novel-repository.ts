@@ -6,7 +6,7 @@ import { z } from "zod";
 import {
   criticResultSchema, ledgerSchema, normalizeNovelPath, novelStateSchema, patchProposalSchema, referenceAdaptationSchema,
   type ApprovalMode, type NovelLedger, type NovelState, type PatchProposal, type ReferenceAdaptation,
-  type ProductionInteractionMode, type ProductionJobRequest, type SkillBindings, type FileContent, type NovelFileView, type NovelSummary,
+  type ProductionInteractionMode, type ProductionJobRequest, type SkillBindings, type StoryPlan, type FileContent, type NovelFileView, type NovelSummary,
 } from "../domain";
 import {
   contentHash, stateHash, adaptationAuthorityHashes, decideNovelCommand, novelCommandPaths, NovelPolicyError,
@@ -232,6 +232,9 @@ export class NovelRepository {
   }
   async cancelAutonomousOpening(novelId: string): Promise<NovelState> {
     return (await this.execute(novelId, { type: "cancel_autonomous_opening" })).state;
+  }
+  async commitStoryPlan(novelId: string, jobId: string, plan: StoryPlan, basis: Record<string, string>): Promise<NovelState> {
+    return (await this.execute(novelId, { type: "commit_story_plan", jobId, plan, basis })).state;
   }
   async commitProductionPlan(novelId: string, jobId: string, changes: PatchProposal["changes"], basis: Record<string, string>): Promise<NovelState> {
     return (await this.execute(novelId, { type: "commit_plan", jobId, changes, basis })).state;

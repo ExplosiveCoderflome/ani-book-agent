@@ -19,7 +19,7 @@ export const productionAuthorizationSchema = z.object({
   scope: z.object({ fromChapter: z.number().int().positive().optional(), toChapter: z.number().int().positive().optional(), paths: z.array(z.string()).max(200).optional() }),
   interactionMode: z.enum(["standard", "autonomous_opening"]),
   revoked: z.boolean().default(false),
-  confirmedPlan: z.object({ volume: z.number().int().positive(), planSha256: z.string().length(64), curveSha256: z.string().length(64) }).optional(),
+  confirmedPlan: z.object({ volume: z.number().int().positive(), planSha256: z.string().length(64), curveSha256: z.string().length(64), storyPlanSha256: z.string().length(64).optional() }).optional(),
 });
 export type ProductionAuthorization = z.infer<typeof productionAuthorizationSchema>;
 
@@ -185,7 +185,7 @@ export function isAutonomousOpeningBundle(state: NovelState, changes: Array<z.in
 export function patchApproval(state: NovelState, changes: Array<z.infer<typeof patchChangeSchema>>): "auto" | "author" {
   if (isAutonomousOpeningBundle(state, changes)) return "auto";
   if (state.phase !== "discovery" && changes.some((change) => change.path.toLowerCase() === "book/ledger.yaml")) return "author";
-  if (changes.some((change) => /^(?:book\/(?:blueprint\.md|tension-curve\.yaml)$|volumes\/volume-\d{3}-tension\.yaml$|book\/characters\/|chapters\/)/i.test(change.path))) return "author";
+  if (changes.some((change) => /^(?:book\/(?:blueprint\.md|story-plan\.yaml|tension-curve\.yaml)$|volumes\/volume-\d{3}(?:-tension\.yaml|\.md)$|book\/characters\/|chapters\/)/i.test(change.path))) return "author";
   return changes.some((change) => {
     const record = state.files[change.path];
     return record?.protected || record?.source === "author";

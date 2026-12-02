@@ -3,7 +3,7 @@ import type {
   DeconstructionMode, FileContent, MarketRadarSnapshot, MarketRadarSummary, NovelFileView, NovelLedger, NovelState, NovelSummary,
   PatchProposal, PreferenceSignalInput, ProductionInteractionMode, ProductionJobRequest, ReferenceAdaptation, ReferenceAnalysis, ReferenceAnalysisPreset,
   ReferenceCharacterProfile, ReferenceSection, ReferenceState, ReferenceStructureRadar, SkillBindings, SkillSandboxCapabilities,
-  SkillVersion, TokenEstimate,
+  SkillVersion, StoryPlan, TokenEstimate,
 } from "../domain";
 
 export type RuntimeRunState = {
@@ -40,6 +40,7 @@ export interface NovelProjectStore {
   rejectProposal(raw: PatchProposal): Promise<PatchProposal>;
   saveAuthorFile(novelId: string, relativePath: string, content: string, expectedSha256: string): Promise<FileContent>;
   readLedger(novelId: string): Promise<NovelLedger>;
+  commitStoryPlan(novelId: string, jobId: string, plan: StoryPlan, basis: Record<string, string>): Promise<NovelState>;
   commitProductionPlan(novelId: string, jobId: string, changes: PatchProposal["changes"], basis: Record<string, string>): Promise<NovelState>;
   confirmProductionPlan(novelId: string, jobId: string): Promise<NovelState>;
   commitChapter(novelId: string, input: ChapterCommitInput): Promise<{ state: NovelState; path: string; sha256: string }>;
@@ -66,7 +67,7 @@ export type ProductionClaimOptions = { expectedStateHash?: string; previousJob?:
 export type NovelAgentStore = Pick<NovelProjectStore, "get" | "listFiles" | "readProjectFile" | "search" | "prepareProposal" | "applyProposal">;
 export type NovelWorkflowStore = Pick<NovelProjectStore,
   "get" | "listFiles" | "readProjectFile" | "stateHash" | "adaptations" | "activeAdaptations"
-  | "commitProductionPlan" | "commitChapter" | "commitReviewReport" | "exportNovel" | "finishProductionJob"
+  | "commitStoryPlan" | "commitProductionPlan" | "commitChapter" | "commitReviewReport" | "exportNovel" | "finishProductionJob"
 >;
 
 export interface ReferenceLibraryStore {

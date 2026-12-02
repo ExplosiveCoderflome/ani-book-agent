@@ -10,7 +10,8 @@ import {
   type ActualTensionCurve, type VolumeTensionCurve,
 } from "../src/domain";
 import { NovelRepository } from "../src/infrastructure/novel-repository";
-import { acceptedReview, chapterBasis } from "./novel-test-fixture";
+import { acceptedReview, chapterBasis, chapterCardsFixture, storyPlanFixture } from "./novel-test-fixture";
+import { renderChapterCards } from "../src/domain";
 
 const zeroHash = "0".repeat(64);
 const emotion = { kind: "pressure" as const, intensity: 3 };
@@ -59,12 +60,15 @@ test("repository protects locked curve nodes and commits actual observations ato
     const ledger = "version: 1\ndecisions: []\ncharacters: []\nworldRules: []\nopenThreads: []\ncontinuity: []\n";
     const opening = await repository.prepareProposal(state.novelId, { intent: "开书", summary: "完整开书", changes: [{ operation: "create", path: "book/blueprint.md", content: "# 蓝图\n" }, { operation: "create", path: "book/ledger.yaml", content: ledger }, { operation: "create", path: "book/tension-curve.yaml", content: stringify(book(), { lineWidth: 0 }) }] });
     await repository.approveProposal(opening);
-    const plan = "# 第一卷\n\n## 第 1 章\n\n- goal: 建立压力\n- resistance: 阻碍\n- turn: 选择\n- characterShift: 改变\n- payoff: 回报\n- hook: 钩子\n";
     const shortCurve = volumeTensionCurveSchema.parse({ ...volume(), chapterRange: { from: 1, to: 1 }, points: [volume().points[0]] });
     await repository.claimProductionJob(state.novelId, "writing-job", { goal: "write_chapters", scope: { fromChapter: 1, toChapter: 1 } }, "standard");
+    const storyState = await repository.get(state.novelId);
+    await repository.commitStoryPlan(state.novelId, "writing-job", storyPlanFixture(storyState), chapterBasis(storyState));
     const planningBasis = chapterBasis(await repository.get(state.novelId));
+    const plan = renderChapterCards(chapterCardsFixture(1, 1), planningBasis["book/story-plan.yaml"]!);
     shortCurve.basis.blueprintSha256 = planningBasis["book/blueprint.md"]!;
     shortCurve.basis.bookCurveSha256 = planningBasis["book/tension-curve.yaml"]!;
+    shortCurve.basis.storyPlanSha256 = planningBasis["book/story-plan.yaml"]!;
     await repository.commitProductionPlan(state.novelId, "writing-job", [{ operation: "create", path: "volumes/volume-001.md", content: plan }, { operation: "create", path: "volumes/volume-001-tension.yaml", content: stringify(shortCurve, { lineWidth: 0 }) }], planningBasis);
     const curveFile = await repository.readProjectFile(state.novelId, "volumes/volume-001-tension.yaml");
     await assert.rejects(() => repository.saveAuthorFile(state.novelId, curveFile.path, "points: []\n", curveFile.sha256), (error: unknown) => error instanceof AppError && error.code === "TENSION_CURVE_INVALID");

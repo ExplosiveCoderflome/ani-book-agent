@@ -4,7 +4,7 @@ import test from "node:test";
 import { classifyProductionError, createNovelService, workflowTimestamp } from "../src/application/novel-service";
 import { newNovelState, type SkillBindings } from "../src/domain";
 
-const skillVersions = Object.fromEntries(["volume-planning", "chapter-writing", "critique", "character-planning"].map((id) => [id, id + "-v1"]));
+const skillVersions = Object.fromEntries(["volume-planning", "chapter-writing", "critique", "character-planning", "blueprint"].map((id) => [id, id + "-v1"]));
 const frozenBindings = (): SkillBindings => ({ version: 1, skills: Object.entries(skillVersions).map(([skillId, version]) => ({ skillId, version, enabled: true, agents: [], tasks: [] })) });
 
 test("job creation captures Skill bindings once and persists an isolated version snapshot", async () => {
@@ -16,14 +16,26 @@ test("job creation captures Skill bindings once and persists an isolated version
   const expectedBindings = structuredClone(bindings);
   let freezes = 0; let runs = 0; let started: any;
   const deps: any = {
-    novels: { get: async () => state, stateHash: () => "b".repeat(64), claimProductionJob: async () => state },
+    novels: { get: async () => state, stateHash: () => "b".repeat(64), claimProductionJob: async (_id: string, jobId: string, request: any, interactionMode: any) => {
+      state.productionAuthorization = { jobId, goal: request.goal, scope: request.goal === "write_chapters" ? { ...request.scope, toChapter: 2 } : request.scope, interactionMode, revoked: false };
+      return state;
+    } },
     skills: { freezeBindings: async () => { freezes += 1; return bindings; }, resolveForAgent: async () => { throw new Error("must not read live bindings again"); } },
     preferences: { get: async () => ({ version: 1 }) }, adaptations: { list: async () => [] }, sanitizeError: String,
-    production: { createRun: async () => { runs += 1; return { runId: "frozen-job", start: async ({ inputData }: any) => { started = inputData; return { status: "running" }; } }; } },
+    production: { createRun: async () => { runs += 1; return { runId: "frozen-job", start: async ({ inputData }: any) => { started = inputData; return { status: "running" }; } }; }, getWorkflowRunById: async () => ({ status: "running", resourceId: state.novelId, payload: { ...started, scope: { fromChapter: 1, toChapter: 3 } } }) },
   };
   const service = createNovelService(deps);
-  await service.startProductionJob(state.novelId, { goal: "write_chapters", scope: {} });
+  const job = await service.startProductionJob(state.novelId, { goal: "write_chapters", scope: {} });
   assert.equal(freezes, 1);
+  assert.deepEqual(started.scope, { fromChapter: 1, toChapter: 2 });
+  assert.equal(started.storyPlanningVersion, 1);
+  assert.equal(job.scope.toChapter, 2);
+  assert.equal((await service.jobView(state.novelId, job.id)).scope.toChapter, 2);
+  const runningView = deps.production.getWorkflowRunById;
+  delete state.productionAuthorization;
+  deps.production.getWorkflowRunById = async () => ({ status: "success", resourceId: state.novelId, payload: { ...started, scope: { fromChapter: 1, toChapter: 3 } }, result: { completedThrough: 2 } });
+  assert.equal((await service.jobView(state.novelId, job.id)).scope.toChapter, 2);
+  deps.production.getWorkflowRunById = runningView;
   assert.deepEqual(started.execution.skillBindings, expectedBindings);
   assert.deepEqual(started.execution.skillVersions, skillVersions);
   bindings.skills[0]!.version = "new-version";

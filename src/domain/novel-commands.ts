@@ -8,6 +8,7 @@ import {
 } from "./project";
 import { referenceAdaptationSchema, transitionAdaptation, type ReferenceAdaptation } from "./reference-adaptation";
 import { skillBindingsSchema, type SkillBindings } from "./skill";
+import { STORY_PLAN_PATH, storyPlanSchema, validateChapterCards, volumeForChapter, type StoryPlan } from "./story-plan";
 import {
   actualTensionCurveSchema, actualTensionPath, bookTensionCurveSchema, diagnoseTension, isTargetTensionCurvePath,
   isTensionCurvePath, lockedPointChanges, markAuthorEdits, targetTensionCurveSchema, tensionCurveAssetSchema, volumeTensionCurveSchema, volumeTensionPath,
@@ -30,7 +31,7 @@ const exportPath = (title: string) => `exports/${title.replace(/[<>:"/\\|?*\x00-
 const internalPath = (path: string) => /^(?:workspace\/(?:proposals|analysis|reviews)\/|workspace\/references\/adaptations\/)/.test(path.toLowerCase());
 const protectedFile = (state: NovelState, path: string) => state.files[path]?.protected || state.files[path]?.source === "author";
 export function adaptationAuthorityHashes(state: NovelState) {
-  return Object.fromEntries(Object.entries(state.files).filter(([path]) => ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml"].includes(path) || /^volumes\/volume-\d{3}(?:-tension)?\.(?:md|yaml)$/.test(path)).map(([path, record]) => [path, record.sha256]));
+  return Object.fromEntries(Object.entries(state.files).filter(([path]) => ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml", STORY_PLAN_PATH].includes(path) || /^volumes\/volume-\d{3}(?:-tension)?\.(?:md|yaml)$/.test(path)).map(([path, record]) => [path, record.sha256]));
 }
 
 export class NovelPolicyError extends Error {
@@ -62,6 +63,7 @@ export type NovelCommand =
   | { type: "claim_job"; jobId: string; request: ProductionJobRequest; interactionMode: ProductionInteractionMode; options?: ClaimOptions }
   | { type: "finish_job"; jobId: string; outcome: "completed" | "failed" | "canceled" }
   | { type: "cancel_autonomous_opening" }
+  | { type: "commit_story_plan"; jobId: string; plan: StoryPlan; basis: Record<string, string> }
   | { type: "commit_plan"; jobId: string; changes: PatchProposal["changes"]; basis: Record<string, string> }
   | { type: "confirm_plan"; jobId: string }
   | { type: "commit_chapter"; input: ChapterCommitInput }
@@ -72,16 +74,19 @@ export type NovelFileChange = { operation: "create" | "replace"; path: string; c
 export type NovelDecision = { state: NovelState; changes: NovelFileChange[]; duplicate: boolean; proposal?: PatchProposal; path?: string; adaptation?: ReferenceAdaptation; content?: string; chapterCount?: number };
 
 export function novelCommandPaths(state: NovelState, command: NovelCommand): string[] {
-  const authority = ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml", volumePlanPath(state.currentVolume), volumeTensionPath(state.currentVolume)];
+  const authority = ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml", STORY_PLAN_PATH, volumePlanPath(state.currentVolume), volumeTensionPath(state.currentVolume)];
+  const historicalCurves = Object.keys(state.files).filter((path) => /^volumes\/volume-\d{3}-tension\.yaml$/.test(path));
   let paths: string[] = [];
   switch (command.type) {
     case "create": paths = ["workspace/ideas.md"]; break;
-    case "observe_external": case "author_edit": paths = [command.path]; break;
+    case "observe_external": paths = [command.path]; break;
+    case "author_edit": paths = command.path === STORY_PLAN_PATH ? [...authority, ...historicalCurves] : [command.path]; break;
     case "initialize_bindings": paths = ["workspace/skill-bindings.yaml"]; break;
-    case "prepare_proposal": case "apply_proposal": case "approve_proposal": case "reject_proposal": paths = [...authority, ...command.proposal.changes.map((change) => change.path), proposalPath(command.proposal.id)]; break;
+    case "prepare_proposal": case "apply_proposal": case "approve_proposal": case "reject_proposal": paths = [...authority, ...(command.proposal.changes.some((change) => change.path === STORY_PLAN_PATH) ? historicalCurves : []), ...command.proposal.changes.map((change) => change.path), proposalPath(command.proposal.id)]; break;
     case "create_adaptation": paths = [adaptationPath(command.adaptation.id), ...Object.keys(adaptationAuthorityHashes(state)), ...Object.keys(command.adaptation.authorityFiles)]; break;
     case "transition_adaptation": case "stale_adaptation": paths = [adaptationPath(command.adaptationId), ...Object.keys(adaptationAuthorityHashes(state))]; break;
     case "claim_job": case "confirm_plan": paths = authority; break;
+    case "commit_story_plan": paths = [...authority, ...historicalCurves, ...Object.keys(command.basis)]; break;
     case "commit_plan": paths = [...authority, ...command.changes.map((change) => change.path), ...Object.keys(command.basis)]; break;
     case "commit_chapter": paths = [...authority, chapterPath(command.input.chapter), actualTensionPath(state.currentVolume), ...Object.keys(command.input.basis), ...command.input.review.newCharacterProfiles.map((profile) => `book/characters/${profile.id}.md`)]; break;
     case "commit_report": paths = [...Object.keys(command.basis), reviewPath(command.jobId)]; break;
@@ -97,7 +102,7 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
   const contents = context.contents;
   const read = (path: string) => { const content = contents[path]; if (content === undefined) return fail("FILE_NOT_FOUND", `${path} 不存在。`); return content; };
   const invalidatePlan = (path: string) => {
-    if (["book/blueprint.md", "book/tension-curve.yaml", volumePlanPath(state.currentVolume), volumeTensionPath(state.currentVolume)].includes(path) && state.productionAuthorization) delete state.productionAuthorization.confirmedPlan;
+    if (["book/blueprint.md", "book/tension-curve.yaml", STORY_PLAN_PATH, volumePlanPath(state.currentVolume), volumeTensionPath(state.currentVolume)].includes(path) && state.productionAuthorization) delete state.productionAuthorization.confirmedPlan;
   };
   const write = (path: string, content: string, source: "agent" | "author" = "agent", protect?: boolean) => {
     path = validPath(path);
@@ -128,11 +133,24 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
     validateAsset("book/ledger.yaml", read("book/ledger.yaml"));
     validateAsset("book/tension-curve.yaml", read("book/tension-curve.yaml"));
   };
+  const storyReady = () => {
+    if (!state.files[STORY_PLAN_PATH]) fail("STORY_PLAN_REQUIRED", "请先生成并确认全书主线规划。", "replan");
+    const story = contract("STORY_PLAN_INVALID", "全书主线规划无效", () => storyPlanSchema.parse(parse(read(STORY_PLAN_PATH))));
+    if (story.basis.blueprintSha256 !== state.files["book/blueprint.md"]?.sha256) fail("STORY_PLAN_STALE", "作品蓝图已变化，请由作者批准更新全书主线。", "author_approval");
+    return story;
+  };
   const currentPlan = () => {
+    const story = storyReady();
     const plan = read(volumePlanPath(state.currentVolume));
     const curve = contract("TENSION_CURVE_INVALID", "分卷曲线无效", () => volumeTensionCurveSchema.parse(parse(read(volumeTensionPath(state.currentVolume)))));
-    if (curve.volume !== state.currentVolume || curve.basis.volumePlanSha256 !== contentHash(plan) || curve.basis.blueprintSha256 !== state.files["book/blueprint.md"]?.sha256 || curve.basis.bookCurveSha256 !== state.files["book/tension-curve.yaml"]?.sha256) fail("PRODUCTION_PLAN_STALE", "卷计划或曲线依据已变化，请重新规划并确认。", "replan");
-    return { plan, curve };
+    if (curve.volume !== state.currentVolume || curve.basis.volumePlanSha256 !== contentHash(plan) || curve.basis.blueprintSha256 !== state.files["book/blueprint.md"]?.sha256 || curve.basis.bookCurveSha256 !== state.files["book/tension-curve.yaml"]?.sha256 || curve.basis.storyPlanSha256 !== state.files[STORY_PLAN_PATH]?.sha256) fail("PRODUCTION_PLAN_STALE", "卷计划、曲线或主线依据已变化，请由作者批准重新规划。", "author_approval");
+    const volume = volumeForChapter(story, state.nextChapter);
+    if (!volume || volume.volume !== state.currentVolume || curve.chapterRange.from < volume.fromChapter || curve.chapterRange.to > volume.toChapter) fail("STORY_VOLUME_MISMATCH", "当前卷规划不符合全书分卷边界。", "replan");
+    return { plan, curve, story, volume };
+  };
+  const checkCards = (markdown: string, story: StoryPlan, from: number, to: number) => {
+    try { return validateChapterCards(markdown, story, state.files[STORY_PLAN_PATH]!.sha256, from, to); }
+    catch (error) { fail("CHAPTER_CARDS_INVALID", error instanceof Error ? error.message : "章节卡与全书主线不一致。", "author_approval"); }
   };
   const checkAdaptationAuthority = (adaptation: ReferenceAdaptation) => {
     if (adaptation.scope.fromChapter < state.nextChapter || adaptation.scope.toChapter > adaptation.scope.fromChapter + 19) fail("ADAPTATION_SCOPE_INVALID", `仿写范围必须从第 ${state.nextChapter} 章或之后开始，单份提案最多覆盖 20 章。`);
@@ -168,6 +186,7 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
       if (state.files[path]!.sha256 !== command.expectedSha256 || contentHash(read(path)) !== command.expectedSha256) fail("FILE_STALE", "文件已变化，请重新读取后再保存。");
       let content = command.content;
       validateAsset(path, content);
+      if (path === STORY_PLAN_PATH) validateStoryChange(state, storyPlanSchema.parse(parse(content)), contents);
       if (isTargetTensionCurvePath(path)) content = yaml(markAuthorEdits(targetTensionCurveSchema.parse(parse(read(path))), targetTensionCurveSchema.parse(parse(content))));
       write(path, content, "author", true); result.path = path; break;
     }
@@ -191,6 +210,10 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
       const approval = patchApproval(state, stored.changes);
       if (approval === "author" && command.type !== "approve_proposal") fail("AUTHOR_APPROVAL_REQUIRED", "这次修改需要作者确认。", "author_approval");
       for (const change of stored.changes) write(change.path, change.content);
+      if (stored.changes.some((change) => change.path === STORY_PLAN_PATH)) {
+        const story = storyPlanSchema.parse(parse(stored.changes.find((change) => change.path === STORY_PLAN_PATH)!.content));
+        state.currentVolume = volumeForChapter(story, state.nextChapter)?.volume ?? state.currentVolume;
+      }
       if (state.phase === "discovery" && ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml"].every((path) => state.files[path])) state.phase = "writing";
       state.appliedProposalIds = [...state.appliedProposalIds.slice(-199), stored.id];
       result.proposal = { ...stored, status: "applied" };
@@ -215,6 +238,13 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
         openingReady();
         const { fromChapter, toChapter } = request.scope;
         if (fromChapter !== state.nextChapter || toChapter === undefined || toChapter < fromChapter || toChapter > fromChapter + 4) fail("CHAPTER_SCOPE_INVALID", `章节范围必须从第 ${state.nextChapter} 章开始，单次最多 5 章。`);
+        if (state.files[STORY_PLAN_PATH]) {
+          const story = storyReady(); const volume = volumeForChapter(story, fromChapter);
+          if (command.interactionMode === "autonomous_opening" && story.totalChapters < 3) fail("AUTONOMOUS_STORY_TOO_SHORT", "全自动开书的全书规划必须至少覆盖前三章。", "replan");
+          if (!volume) fail("STORY_PLAN_COMPLETE", "全书规划的章节均已完成，不能越过规划范围。", "replan");
+          state.currentVolume = volume.volume;
+          if (command.interactionMode === "standard") request.scope.toChapter = Math.min(toChapter, volume.toChapter);
+        }
       }
       const retriesAutonomous = replacesPrevious && previous?.status === "failed" && previousGrant?.revoked && previousGrant.interactionMode === "autonomous_opening" && previousGrant.goal === "write_chapters" && previousGrant.scope.toChapter === 3;
       if (command.interactionMode === "autonomous_opening" && ((!retriesAutonomous && state.approvalMode !== "autonomous_opening") || request.goal !== "write_chapters" || state.nextChapter > 3 || request.scope.toChapter !== 3)) fail("AUTONOMOUS_OPENING_COMPLETE", "全自动开书只允许完成已授权的前三章。");
@@ -235,17 +265,35 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
       if (state.approvalMode === "milestone") result.duplicate = true;
       else state.approvalMode = "milestone";
       break;
+    case "commit_story_plan": {
+      const grant = owner(command.jobId, "write_chapters"); openingReady();
+      if (state.files[STORY_PLAN_PATH] || contents[STORY_PLAN_PATH] !== undefined) fail("FILE_EXISTS", "全书主线已存在，更新必须通过作者审批提案。", "author_approval");
+      checkBasis(command.basis, ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml"]);
+      const story = contract("STORY_PLAN_INVALID", "全书主线规划无效", () => storyPlanSchema.parse(command.plan));
+      if (grant.interactionMode === "autonomous_opening" && story.totalChapters < 3) fail("AUTONOMOUS_STORY_TOO_SHORT", "全自动开书的全书规划必须至少覆盖前三章。", "replan");
+      if (story.basis.blueprintSha256 !== state.files["book/blueprint.md"]?.sha256) fail("FILE_STALE", "主线规划的作品蓝图依据已变化。");
+      if (story.totalChapters < state.nextChapter) fail("STORY_PLAN_HISTORY", "全书主线必须覆盖当前待写章节，不能退回已完成范围。", "author_approval");
+      validateStoryChange(state, story, contents);
+      write(STORY_PLAN_PATH, yaml(story));
+      const volume = volumeForChapter(story, state.nextChapter)!;
+      state.currentVolume = volume.volume;
+      if (grant.interactionMode === "standard") grant.scope.toChapter = Math.min(grant.scope.toChapter!, volume.toChapter);
+      break;
+    }
     case "commit_plan": {
       const grant = owner(command.jobId, "write_chapters"); openingReady();
+      const story = storyReady(); const volume = volumeForChapter(story, state.nextChapter);
+      if (!volume || volume.volume !== state.currentVolume) fail("STORY_VOLUME_MISMATCH", "待写章节与当前卷不一致。");
       const planPath = volumePlanPath(state.currentVolume); const curvePath = volumeTensionPath(state.currentVolume);
-      checkBasis(command.basis, ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml"]);
+      checkBasis(command.basis, ["book/blueprint.md", "book/ledger.yaml", "book/tension-curve.yaml", STORY_PLAN_PATH]);
       for (const change of command.changes) if (change.path === curvePath) {
         const curve = contract("TENSION_CURVE_INVALID", "分卷曲线无效", () => volumeTensionCurveSchema.parse(parse(change.content)));
-        if (curve.basis.blueprintSha256 !== state.files["book/blueprint.md"]?.sha256 || curve.basis.bookCurveSha256 !== state.files["book/tension-curve.yaml"]?.sha256) fail("FILE_STALE", "卷规划生成依据已经变化，请重新生成。");
+        if (curve.basis.blueprintSha256 !== state.files["book/blueprint.md"]?.sha256 || curve.basis.bookCurveSha256 !== state.files["book/tension-curve.yaml"]?.sha256 || curve.basis.storyPlanSha256 !== state.files[STORY_PLAN_PATH]?.sha256) fail("FILE_STALE", "卷规划生成依据已经变化，请重新生成。");
       }
       const changes = normalizeChanges(state, command.changes);
       if (!changes.length || changes.some((change) => ![planPath, curvePath].includes(change.path))) fail("PRODUCTION_PLAN_PATH", "卷规划只能提交当前卷计划与目标曲线。");
       validateChanges(state, changes, contents);
+      unprotected(changes.map((change) => change.path));
       for (const change of changes) {
         if (change.path === planPath && state.files[planPath] && !change.content.startsWith(read(planPath))) fail("AUTHOR_CONTENT_CHANGED", "补充卷规划必须完整保留已有章节卡正文。", "author_approval");
         if (change.path === curvePath && state.files[curvePath]) {
@@ -256,14 +304,18 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
       }
       const plan = changes.find((change) => change.path === planPath)?.content ?? read(planPath);
       const curve = volumeTensionCurveSchema.parse(parse(changes.find((change) => change.path === curvePath)?.content ?? read(curvePath)));
-      if (!planCovers(plan, grant.scope.fromChapter!, grant.scope.toChapter!) || curve.chapterRange.from > grant.scope.fromChapter! || curve.chapterRange.to < grant.scope.toChapter!) fail("PRODUCTION_PLAN_INCOMPLETE", "卷规划没有完整覆盖本次任务章节。");
+      const from = Math.max(grant.scope.fromChapter!, volume.fromChapter, state.nextChapter); const to = Math.min(grant.scope.toChapter!, volume.toChapter);
+      if (curve.chapterRange.from < volume.fromChapter || curve.chapterRange.to > volume.toChapter || curve.chapterRange.from > from || curve.chapterRange.to < to) fail("PRODUCTION_PLAN_INCOMPLETE", "卷规划没有覆盖本次任务在当前卷中的章节，或越过分卷边界。");
+      checkCards(plan, story, from, to);
       delete grant.confirmedPlan; break;
     }
     case "confirm_plan": {
       const grant = owner(command.jobId, "write_chapters"); openingReady();
-      const { plan, curve } = currentPlan();
-      if (!planCovers(plan, grant.scope.fromChapter!, grant.scope.toChapter!) || curve.chapterRange.from > grant.scope.fromChapter! || curve.chapterRange.to < grant.scope.toChapter!) fail("PRODUCTION_PLAN_INCOMPLETE", "卷规划没有完整覆盖本次任务章节。");
-      grant.confirmedPlan = { volume: state.currentVolume, planSha256: state.files[volumePlanPath(state.currentVolume)]!.sha256, curveSha256: state.files[volumeTensionPath(state.currentVolume)]!.sha256 };
+      const { plan, curve, story, volume } = currentPlan();
+      const from = Math.max(grant.scope.fromChapter!, volume.fromChapter, state.nextChapter); const to = Math.min(grant.scope.toChapter!, volume.toChapter);
+      if (curve.chapterRange.from > from || curve.chapterRange.to < to) fail("PRODUCTION_PLAN_INCOMPLETE", "卷规划没有完整覆盖本次任务章节。");
+      checkCards(plan, story, from, to);
+      grant.confirmedPlan = { volume: state.currentVolume, planSha256: state.files[volumePlanPath(state.currentVolume)]!.sha256, curveSha256: state.files[volumeTensionPath(state.currentVolume)]!.sha256, storyPlanSha256: state.files[STORY_PLAN_PATH]!.sha256 };
       break;
     }
     case "commit_chapter": {
@@ -272,11 +324,12 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
       if (chapter !== state.nextChapter || chapter < grant.scope.fromChapter! || chapter > grant.scope.toChapter!) fail("CHAPTER_SEQUENCE", `当前应提交已授权范围内的第 ${state.nextChapter} 章。`);
       if (!text.trim() || review.verdict !== "accepted") fail("CHAPTER_NOT_ACCEPTED", "只有正文非空且独立验收通过的章节可以提交。", "replan");
       const planPath = volumePlanPath(state.currentVolume); const curvePath = volumeTensionPath(state.currentVolume);
-      checkBasis(basis, ["book/blueprint.md", "book/ledger.yaml", planPath, curvePath]);
+      checkBasis(basis, ["book/blueprint.md", "book/ledger.yaml", STORY_PLAN_PATH, planPath, curvePath]);
       const confirmed = grant.confirmedPlan;
-      if (grant.interactionMode !== "autonomous_opening" && (!confirmed || confirmed.volume !== state.currentVolume || confirmed.planSha256 !== state.files[planPath]?.sha256 || confirmed.curveSha256 !== state.files[curvePath]?.sha256)) fail("PLAN_CONFIRMATION_REQUIRED", "当前卷计划与曲线尚未确认，或确认后已经变化。", "author_approval");
-      const { plan, curve } = currentPlan();
-      if (!planCovers(plan, chapter, chapter) || !curve.points.some((point) => point.chapter === chapter)) fail("PRODUCTION_PLAN_INCOMPLETE", "当前章节没有完整章节卡和曲线节点。");
+      if (grant.interactionMode !== "autonomous_opening" && (!confirmed || confirmed.volume !== state.currentVolume || confirmed.planSha256 !== state.files[planPath]?.sha256 || confirmed.curveSha256 !== state.files[curvePath]?.sha256 || confirmed.storyPlanSha256 !== state.files[STORY_PLAN_PATH]?.sha256)) fail("PLAN_CONFIRMATION_REQUIRED", "当前主线、卷计划与曲线尚未确认，或确认后已经变化。", "author_approval");
+      const { plan, curve, story, volume } = currentPlan();
+      checkCards(plan, story, chapter, chapter);
+      if (!curve.points.some((point) => point.chapter === chapter)) fail("PRODUCTION_PLAN_INCOMPLETE", "当前章节没有完整章节卡和曲线节点。");
       if (chapter > 1 && !state.files[chapterPath(chapter - 1)]) fail("CHAPTER_SEQUENCE", "上一章稳定正文缺失，不能跳章提交。");
       const path = chapterPath(chapter); const actualPath = actualTensionPath(state.currentVolume);
       unprotected([path, "book/ledger.yaml", actualPath]);
@@ -290,7 +343,10 @@ export function decideNovelCommand(input: NovelState | undefined, command: Novel
       const observation = evidence.length ? { ...review.actualTension, evidence } : { ...review.actualTension, evidence: ["正文证据未能精确定位；该观察仅供走势参考。"], confidence: Math.min(review.actualTension.confidence, .35) };
       const points = [...(previous?.points.filter((point) => point.chapter !== chapter) ?? []), { id: `chapter-${String(chapter).padStart(3, "0")}`, chapter, ...observation }].sort((a, b) => a.chapter - b.chapter);
       write(actualPath, yaml(actualTensionCurveSchema.parse({ schemaVersion: 1, kind: "actual", volume: state.currentVolume, basis: { targetCurveSha256: state.files[curvePath]!.sha256, volumePlanSha256: state.files[planPath]!.sha256, chapterHashes: { ...(previous?.basis.chapterHashes ?? {}), [String(chapter)]: contentHash(text) }, generatedAt: context.now }, points, diagnostics: diagnoseTension(points, curve.points) })));
-      state.nextChapter = chapter + 1; result.path = path; break;
+      state.nextChapter = chapter + 1;
+      if (chapter === story.totalChapters) state.phase = "completed";
+      else if (chapter === volume.toChapter) { state.currentVolume = volume.volume + 1; delete grant.confirmedPlan; }
+      result.path = path; break;
     }
     case "commit_report": {
       owner(command.jobId, "review_project");
@@ -337,6 +393,7 @@ function sameProposalPayload(a: PatchProposal, b: PatchProposal) {
 function validateAsset(path: string, content: string) {
   path = path.toLowerCase();
   if (path === "book/ledger.yaml") contract("LEDGER_INVALID", "账本内容不符合结构化合同", () => ledgerSchema.parse(parse(content)));
+  if (path === STORY_PLAN_PATH) contract("STORY_PLAN_INVALID", "全书主线不符合结构化合同", () => storyPlanSchema.parse(parse(content)));
   if (path === "workspace/skill-bindings.yaml") contract("SKILL_BINDINGS_INVALID", "Skill 绑定不符合结构化合同", () => skillBindingsSchema.parse(parse(content)));
   if (path.startsWith("book/characters/") && path.endsWith(".md")) contract("CHARACTER_PROFILE_INVALID", "角色档案不符合文件合同", () => characterProfileContentSchema.parse(content));
   if (isTensionCurvePath(path)) contract("TENSION_CURVE_INVALID", "张力曲线不符合结构化合同", () => {
@@ -376,6 +433,8 @@ function assertGeneralChanges(state: NovelState, changes: PatchProposal["changes
     }
   }
   validateChanges(state, changes, contents);
+  const story = changes.find((change) => change.path === STORY_PLAN_PATH);
+  if (story) validateStoryChange(state, storyPlanSchema.parse(parse(story.content)), contents, changes.find((change) => change.path === "book/blueprint.md") ? contentHash(changes.find((change) => change.path === "book/blueprint.md")!.content) : undefined);
   if (state.approvalMode === "autonomous_opening" && state.phase === "discovery" && !isAutonomousOpeningBundle(state, changes)) fail("AUTONOMOUS_OPENING_INVALID", "全自动开书必须一次创建蓝图、账本、曲线和角色档案，且不能包含其他创作文件。", "retry");
   if (changes.some((change) => change.path === "book/blueprint.md")) {
     if (!state.files["book/ledger.yaml"] && !changes.some((change) => change.path === "book/ledger.yaml")) fail("LEDGER_REQUIRED", "确认蓝图时必须同时提供连续性账本。", "retry");
@@ -388,6 +447,8 @@ function normalizeChanges(state: NovelState, raw: PatchProposal["changes"]): Pat
   const hash = (path: string) => { const change = changes.find((item) => item.path === path); return change ? contentHash(change.content) : state.files[path]?.sha256; };
   const book = changes.find((change) => change.path === "book/tension-curve.yaml");
   if (book) book.content = contract("TENSION_CURVE_INVALID", "全书曲线无效", () => { const curve = bookTensionCurveSchema.parse(parse(book.content)); curve.basis.blueprintSha256 = hash("book/blueprint.md") ?? curve.basis.blueprintSha256; return yaml(curve); });
+  const story = changes.find((change) => change.path === STORY_PLAN_PATH);
+  if (story) story.content = contract("STORY_PLAN_INVALID", "全书主线无效", () => { const plan = storyPlanSchema.parse(parse(story.content)); plan.basis.blueprintSha256 = hash("book/blueprint.md") ?? plan.basis.blueprintSha256; return yaml(plan); });
   return changes.map((change) => {
     if (!isTargetTensionCurvePath(change.path) || change.path === "book/tension-curve.yaml") return change;
     return contract("TENSION_CURVE_INVALID", "分卷曲线无效", () => {
@@ -395,20 +456,33 @@ function normalizeChanges(state: NovelState, raw: PatchProposal["changes"]): Pat
       curve.basis.blueprintSha256 = hash("book/blueprint.md") ?? curve.basis.blueprintSha256;
       curve.basis.bookCurveSha256 = hash("book/tension-curve.yaml") ?? curve.basis.bookCurveSha256;
       curve.basis.volumePlanSha256 = hash(volumePlanPath(curve.volume)) ?? curve.basis.volumePlanSha256;
+      curve.basis.storyPlanSha256 = hash(STORY_PLAN_PATH) ?? curve.basis.storyPlanSha256;
       return { ...change, content: yaml(curve) };
     });
   });
 }
 
-function chapterNumber(value: string) {
-  if (/^\d+$/.test(value)) return Number(value);
-  const digits: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }; const units: Record<string, number> = { 十: 10, 百: 100, 千: 1000 };
-  let total = 0; let digit = 0;
-  for (const character of value) { if (character in digits) digit = digits[character]!; else if (character in units) { total += (digit || 1) * units[character]!; digit = 0; } else return Number.NaN; }
-  return total + digit;
-}
-function planCovers(plan: string, from: number, to: number) {
-  const chapters = new Set([...plan.matchAll(/^#{1,6}\s*第\s*([\d零〇一二两三四五六七八九十百千]+)\s*章(?=\s|《|[：:—-]|$).*$/gm)].map((match) => chapterNumber(match[1]!)));
-  for (let chapter = from; chapter <= to; chapter++) if (!chapters.has(chapter)) return false;
-  return true;
+function validateStoryChange(state: NovelState, next: StoryPlan, contents: NovelPolicyContext["contents"], blueprintHash = state.files["book/blueprint.md"]?.sha256) {
+  if (next.basis.blueprintSha256 !== blueprintHash) fail("STORY_PLAN_STALE", "全书主线的蓝图依据已变化。", "author_approval");
+  if (next.totalChapters < state.nextChapter - 1) fail("STORY_PLAN_HISTORY", "全书主线不能删除已经提交的章节。", "author_approval");
+  let previous: StoryPlan | undefined;
+  try { previous = storyPlanSchema.parse(parse(contents[STORY_PLAN_PATH] ?? "")); } catch { /* Invalid external edits can be repaired without overwriting prose. */ }
+  const curves = previous || state.nextChapter === 1 ? [] : Object.entries(contents).flatMap(([path, content]) => {
+    if (!/^volumes\/volume-\d{3}-tension\.yaml$/.test(path) || content === undefined) return [];
+    try { const result = volumeTensionCurveSchema.safeParse(parse(content)); return result.success ? [result.data] : []; }
+    catch { return []; }
+  });
+  for (let chapter = 1; chapter < state.nextChapter; chapter++) {
+    const original = previous ? volumeForChapter(previous, chapter)?.volume : curves.find((curve) => curve.chapterRange.from <= chapter && curve.chapterRange.to >= chapter)?.volume ?? (state.currentVolume === 1 ? 1 : undefined);
+    if (original === undefined || volumeForChapter(next, chapter)?.volume !== original) fail("STORY_PLAN_HISTORY", "全书主线不能改变已提交章节的分卷归属。", "author_approval");
+  }
+  if (previous) {
+    let priorIndex = -1;
+    for (const event of previous.events.filter((item) => item.fromChapter < state.nextChapter)) {
+      const nextIndex = next.events.findIndex((item) => item.id === event.id);
+      const changed = next.events[nextIndex];
+      if (!changed || nextIndex <= priorIndex || changed.stageId !== event.stageId || changed.fromChapter !== event.fromChapter || changed.toChapter !== event.toChapter || JSON.stringify(changed.dependsOn) !== JSON.stringify(event.dependsOn)) fail("STORY_PLAN_HISTORY", "已进入正文的关键事件不能删除、重排或更改因果与章节归属。", "author_approval");
+      priorIndex = nextIndex;
+    }
+  }
 }

@@ -42,7 +42,7 @@ function compose() {
   const productionNovels: NovelWorkflowStore = {
     get: novels.get.bind(novels), listFiles: novels.listFiles.bind(novels), readProjectFile: novels.readProjectFile.bind(novels),
     stateHash: novels.stateHash.bind(novels), adaptations: novels.adaptations.bind(novels), activeAdaptations: novels.activeAdaptations.bind(novels),
-    commitProductionPlan: novels.commitProductionPlan.bind(novels), commitChapter: novels.commitChapter.bind(novels),
+    commitStoryPlan: novels.commitStoryPlan.bind(novels), commitProductionPlan: novels.commitProductionPlan.bind(novels), commitChapter: novels.commitChapter.bind(novels),
     commitReviewReport: novels.commitReviewReport.bind(novels), exportNovel: novels.exportNovel.bind(novels), finishProductionJob: novels.finishProductionJob.bind(novels),
   };
   bindSkillCatalog(skills);
